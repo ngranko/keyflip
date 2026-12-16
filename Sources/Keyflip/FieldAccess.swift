@@ -1,227 +1,45 @@
-import ApplicationServices
 import AppKit
 import Carbon
-import Foundation
 import LayoutConversion
 
 enum FieldAccess {
+    private enum Focus {
+        case element(AXUIElement), failed(FieldRead)
+    }
+
     static func read() -> FieldRead {
-        if IsSecureEventInputEnabled() {
-            return .secure
-        }
-        switch focusedElement() {
-        case .failed(let read):
-            return read
+        if IsSecureEventInputEnabled() { return .secure }
+        switch findFocus() {
+        case .failed(let reason): return reason
         case .element(let element):
-            _ = AXBudget.prepare(element)
-            if isSecure(element) {
-                return .secure
+            if let reason = element.rejectInput() { return reason }
+            let role = element.read(kAXRoleAttribute) as? String ?? "?"
+            let handle = FieldHandle.ax(element)
+            // A window or static node may contain unrelated text. Only the typing session can describe it.
+            var field = FieldReading(app: handle.application?.localizedName ?? "?", role: role, value: "",
+                                     selectedRange: NSRange(location: 0, length: 0), selectedText: "")
+            if supportsTextInput(role: role) {
+                guard let value = element.readText() else { return .unsupported }
+                field.value = value
+                let range = element.readRange()
+                field.selectedRange = range ?? NSRange(location: value.utf16.count, length: 0)
+                guard field.selectedRange.isBounded else { return .unsupported }
+                field.selectedText = element.readSelection(field.selectedRange)
+                guard field.selectedText.utf16.count <= AXBudget.textLimit,
+                      range != nil || value.isEmpty || !field.selectedText.isEmpty else { return .unsupported }
             }
-            if hasMarkedText(element) {
-                return .markedText
-            }
-            let role = string(element, kAXRoleAttribute as CFString) ?? "?"
-            guard let contents = readableContents(element, role: role), !AXBudget.expired else { return .unsupported }
-            return .field(FieldSnapshot(
-                handle: .ax(element),
-                reading: FieldReading(
-                    app: focusedAppName(),
-                    role: role,
-                    value: contents.value,
-                    selectedRange: contents.range,
-                    selectedText: contents.selected
-                )
-            ))
+            return .field(FieldSnapshot(handle: handle, reading: field))
         }
     }
 
-    /// A decline is our safety guard, not evidence that the field refuses writes.
-    enum WriteAttempt: Equatable {
-        case wrote
-        case refused
-        case declined
+    static func supportsTextInput(role: String) -> Bool {
+        [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role)
     }
 
-    static func replace(
-        _ snapshot: FieldSnapshot,
-        range: NSRange,
-        with newText: String
-    ) -> WriteAttempt {
-        guard let element = snapshot.handle.element else { return .declined }
-        let reading = snapshot.reading
-        _ = AXBudget.prepare(element)
-        // Browser fields often have AXSelectedText and no AXValue. Nothing
-        // that follows may clamp the write away against an empty value.
-        let hasValue = (reading.value as NSString).length > 0
-        let nsRange = hasValue ? range.clamped(in: reading.value) : range
-
-        if !reading.selectedText.isEmpty || nsRange.length > 0,
-           writeOverSelection(element, range: nsRange, hasValue: hasValue, with: newText)
-        {
-            return .wrote
-        }
-        return writeWholeValue(element, reading, range: nsRange, hasValue: hasValue, with: newText)
-    }
-
-    /// Put the target under a selection and write through `AXSelectedText`.
-    ///
-    /// Written against a selection the field never took, it *inserts* rather
-    /// than replaces, leaving the original next to the conversion — Google
-    /// Forms collapses a programmatic range and doubles the text that way. So
-    /// the range has to read back before the write is allowed to run.
-    private static func writeOverSelection(
-        _ element: AXUIElement,
-        range: NSRange,
-        hasValue: Bool,
-        with newText: String
-    ) -> Bool {
-        if hasValue, selectedRange(element) != range {
-            guard setRange(element, range), selectedRange(element) == range else {
-                DebugLog.event("ax setRange did not take → AXValue")
-                return false
-            }
-        }
-        guard set(element, kAXSelectedTextAttribute as CFString, newText as CFString) else {
-            DebugLog.event("ax set AXSelectedText failed")
-            return false
-        }
-        if hasValue {
-            _ = setRange(element, caret(after: range, newText))
-        }
-        return true
-    }
-
-    /// Replace every character in the field, not just the target.
-    ///
-    /// Zen's multi-line AXTextArea reports offsets that run behind its own
-    /// AXValue, so the string rebuilt here is not always what the field holds
-    /// and setting it flattens the difference across the whole document, line
-    /// breaks first — a 460-character message spoiled to fix one word. Hence
-    /// the refusal to write past the target: anything wider belongs to the
-    /// keystroke path, which touches only what it selects.
-    private static func writeWholeValue(
-        _ element: AXUIElement,
-        _ reading: FieldReading,
-        range: NSRange,
-        hasValue: Bool,
-        with newText: String
-    ) -> WriteAttempt {
-        guard hasValue else {
-            DebugLog.event("ax replace abort: empty AXValue, AXSelectedText failed")
-            return .refused
-        }
-        let value = reading.value as NSString
-        guard range.spansEverything(in: reading.value) else {
-            DebugLog.event(
-                "ax value write declined: \(value.length - range.length) chars outside " +
-                "range=\(range) → retype"
-            )
-            return .declined
-        }
-        let updated = value.replacingCharacters(in: range, with: newText)
-        guard set(element, kAXValueAttribute as CFString, updated as CFString) else {
-            DebugLog.event("ax set AXValue failed")
-            return .refused
-        }
-        _ = setRange(element, caret(after: range, newText))
-        return .wrote
-    }
-
-    /// Whether a write that *reported* success actually landed — Monaco
-    /// answers `.success` and changes nothing.
-    ///
-    /// An unreadable field cannot confirm success or justify another write.
-    enum WriteCheck: Equatable {
-        case applied
-        /// Applied, and the field selected its own completion after it — a
-        /// browser address bar autocompleting the converted text.
-        case completed
-        case unchanged
-        case unreadable
-        case mangled(String)
-    }
-
-    static func verify(
-        _ snapshot: FieldSnapshot,
-        range: NSRange,
-        wrote newText: String,
-        over original: String
-    ) -> WriteCheck {
-        guard let element = snapshot.handle.element else { return .unreadable }
-        guard let contents = textContents(element) else { return .unreadable }
-        return WriteVerification.classify(value: contents.value, selection: contents.range,
-                                          before: snapshot.reading.value, range: range,
-                                          wrote: newText, over: original)
-    }
-
-    /// Put the target under an AX selection and confirm the field agrees.
-    ///
-    /// Apps that discard `AXSelectedText` writes often still honour a selection
-    /// change — Monaco does. Reading the selection back is the whole point:
-    /// without it we would type over a range the field never took.
-    static func select(_ snapshot: FieldSnapshot, range: NSRange, expecting text: String) -> Bool {
-        guard let element = snapshot.handle.element else { return false }
-        // The user's own selection is usually already exactly the target — and
-        // in apps that ignore programmatic selection (Slack) it is the only
-        // selection we will ever get, so check before trying to set one.
-        if string(element, kAXSelectedTextAttribute as CFString) == text {
-            return true
-        }
-        // A write the app refused can leave its selection in a state where the
-        // first setRange is swallowed — Cursor takes the second. Retry once:
-        // the readback is what makes this safe, and it is cheap.
-        for _ in 0..<2 {
-            guard setRange(element, range) else { continue }
-            if string(element, kAXSelectedTextAttribute as CFString) == text {
-                return true
-            }
-        }
-        return false
-    }
-
-    enum CaretRestore: Equatable {
-        case collapsed
-        case selectionHeld
-        case wrongPosition
-        case textChanged
-        case unreadable
-    }
-
-    /// Put the caret back where the snapshot found it, and report whether it
-    /// reads back collapsed. A refused write can leave its selection behind,
-    /// and one backspace against that eats the whole run. One attempt only:
-    /// the rewriter spaces out the retries, since asking again at once gets
-    /// the same stale answer.
-    static func restoreCaret(_ snapshot: FieldSnapshot, expecting text: String) -> CaretRestore {
-        guard let element = snapshot.handle.element else { return .unreadable }
-        let caret = NSRange(location: snapshot.reading.selectedRange.upperBound, length: 0)
-        guard let before = textContents(element),
-              WriteVerification.readSlice(before.value as NSString, at: caret.location - text.utf16.count,
-                    length: text.utf16.count) == text else { return .textChanged }
-        if selectedRange(element) == caret { return .collapsed }
-        guard setRange(element, caret) else { return .unreadable }
-        guard let contents = textContents(element) else { return .unreadable }
-        let value = contents.value
-        guard let now = selectedRange(element) else { return .unreadable }
-        return confirmCaret(now, at: caret.location, in: value, expecting: text)
-    }
-
-    static func confirmCaret(_ range: NSRange, at location: Int, in value: String, expecting text: String) -> CaretRestore {
-        guard range.length == 0 else { return .selectionHeld }
-        guard range.location == location else { return .wrongPosition }
-        let length = text.utf16.count
-        guard !text.isEmpty, WriteVerification.readSlice(value as NSString, at: location - length, length: length) == text else {
-            return .textChanged
-        }
-        return .collapsed
-    }
-
-    private static func caret(after range: NSRange, _ newText: String) -> NSRange {
-        NSRange(location: range.location + (newText as NSString).length, length: 0)
-    }
-
-    private static func focusedAppName() -> String {
-        NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"
+    static func isFocused(_ snapshot: FieldSnapshot) -> Bool {
+        guard !IsSecureEventInputEnabled(), case .element(let element) = findFocus(),
+              snapshot.handle.matches(.ax(element)) else { return false }
+        return element.rejectInput() == nil && !AXBudget.expired
     }
 
     static func castElement(_ value: CFTypeRef?) -> AXUIElement? {
@@ -229,178 +47,79 @@ enum FieldAccess {
         return (value as! AXUIElement)
     }
 
-    private enum FocusResult {
-        case element(AXUIElement)
-        case failed(FieldRead)
-    }
-
-    private static func focusedElement() -> FocusResult {
+    private static func findFocus() -> Focus {
         let system = AXUIElementCreateSystemWide()
-        _ = AXBudget.prepare(system)
-
-        var focused: AnyObject?
-        let err = AXUIElementCopyAttributeValue(
-            system,
-            kAXFocusedUIElementAttribute as CFString,
-            &focused
-        )
-        if err == .success, let element = castElement(focused) {
-            return .element(element)
-        }
-        if err == .apiDisabled {
-            return .failed(.unavailable)
-        }
-        DebugLog.event("ax focusedUIElement \(axName(err))")
-
+        let (error, element) = system.findElement(kAXFocusedUIElementAttribute)
+        if let element { return .element(element) }
+        if error == .apiDisabled { return .failed(.unavailable) }
+        guard !AXBudget.expired else { return .failed(.unsupported) }
         // Some apps only answer through their own application element.
-        guard AXBudget.prepare(system) else { return .failed(.unsupported) }
-        let appElement: AXUIElement
-        switch FocusedApplication.resolve(readSystem: {
-            var app: CFTypeRef?
-            let error = AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute as CFString, &app)
-            let element = castElement(app)
-            return (error, element)
-        }) {
-        case .found(let app): appElement = app
+        switch FocusedApplication.resolve(readSystem: { system.findElement(kAXFocusedApplicationAttribute) }) {
         case .unavailable: return .failed(.unavailable)
         case .missing: return .failed(.noFocus)
+        case .found(let app):
+            ElectronAccessibility.enableIfNeeded(in: app)
+            let (error, element) = app.findElement(kAXFocusedUIElementAttribute)
+            if let element { return .element(element) }
+            DebugLog.event("ax focusedUIElement \(axName(error))")
+            return .failed(error == .apiDisabled ? .unavailable : .noFocus)
         }
-        ElectronAccessibility.enableIfNeeded(in: appElement)
-        guard AXBudget.prepare(appElement) else { return .failed(.unsupported) }
-        var inner: AnyObject?
-        let innerErr = AXUIElementCopyAttributeValue(
-            appElement,
-            kAXFocusedUIElementAttribute as CFString,
-            &inner
-        )
-        guard innerErr == .success, let element = castElement(inner) else {
-            let name = string(appElement, kAXTitleAttribute as CFString) ?? "?"
-            DebugLog.event("ax app=\(name) focusedUIElement \(axName(innerErr))")
-            if innerErr == .apiDisabled { return .failed(.unavailable) }
-            return .failed(.noFocus)
+    }
+
+    enum WriteAttempt: Equatable { case wrote, refused, declined }
+    enum WriteCheck: Equatable { case applied, completed, unchanged, erased, unreadable, mangled(String) }
+    enum CaretRestore: Equatable { case collapsed, selectionHeld, wrongPosition, textChanged, unreadable }
+
+    static func replace(_ snapshot: FieldSnapshot, range: NSRange, with text: String,
+                        isCurrent: () -> Bool = { true }) -> WriteAttempt {
+        let before = snapshot.reading.value
+        guard let element = snapshot.handle.element, range.length > 0, let slice = Range(range, in: before),
+              element.readText() == before, isCurrent() else { return .declined }
+        let original = String(before[slice])
+        if !snapshot.reading.selectedText.isEmpty, snapshot.reading.selectedText != original { return .declined }
+        // Forms may collapse a requested selection. A write there would insert a second word.
+        if element.select(range, expecting: original), isCurrent(), element.set(kAXSelectedTextAttribute, text as CFString) {
+            return .wrote
         }
-        return .element(element)
+        // Rebuilding a multi-line editor's AXValue can destroy formatting outside the target.
+        guard range.spansEverything(in: before), element.readText() == before, isCurrent() else { return .declined }
+        let updated = before.replacingCharacters(in: slice, with: text)
+        return element.set(kAXValueAttribute, updated as CFString) ? .wrote : .refused
     }
 
-    /// AXValue is often empty in web/Electron fields while
-    /// AXNumberOfCharacters + AXStringForRange still work.
-    private static func textContents(
-        _ element: AXUIElement
-    ) -> (value: String, range: NSRange, selected: String)? {
-        let count = intValue(element, kAXNumberOfCharactersAttribute as CFString)
-        if let count, !(0...AXBudget.textLimit).contains(count) { return nil }
-        var value = string(element, kAXValueAttribute as CFString) ?? ""
-        if (value as NSString).length == 0,
-           let chars = count, chars > 0
-        {
-            value = stringForRange(element, NSRange(location: 0, length: chars)) ?? ""
+    static func verify(_ snapshot: FieldSnapshot, range: NSRange, wrote text: String, over original: String) -> WriteCheck {
+        guard let element = snapshot.handle.element, let value = element.readText() else { return .unreadable }
+        let selection = element.readRange() ?? NSRange(location: NSNotFound, length: 0)
+        return WriteVerification.classify(value: value, selection: selection, before: snapshot.reading.value,
+                                          range: range, wrote: text, over: original)
+    }
+
+    static func select(_ snapshot: FieldSnapshot, range: NSRange, expecting text: String) -> Bool {
+        guard let element = snapshot.handle.element else { return false }
+        if snapshot.reading.selectedText == text {
+            return element.matchesSelection(range, expecting: text, userSelected: true)
         }
-        guard value.utf16.count <= AXBudget.textLimit else { return nil }
-        let range = selectedRange(element)
-            ?? NSRange(location: (value as NSString).length, length: 0)
-        guard range.location >= 0, range.length >= 0, range.length <= AXBudget.textLimit else { return nil }
-        let selected = selectedString(element, range: range, value: value)
-        guard selected.utf16.count <= AXBudget.textLimit else { return nil }
-        return (value, range, selected)
+        // Cursor can swallow the first selection after a refused write.
+        return element.select(range, expecting: text) || element.select(range, expecting: text)
     }
 
-    /// Zed focuses nothing finer than its window, and Zen's rich editors can
-    /// focus a static text node. What those elements hold is not the field, so
-    /// they read as empty and leave the typing mirror as the only witness.
-    private static func readableContents(
-        _ element: AXUIElement,
-        role: String
-    ) -> (value: String, range: NSRange, selected: String)? {
-        guard supportsTextInput(role: role) else {
-            DebugLog.event("field rejected: app=\(focusedAppName()) role=\(role) reason=unsupportedRole → mirror only")
-            return ("", NSRange(location: 0, length: 0), "")
-        }
-        return textContents(element)
+    static func restoreCaret(_ snapshot: FieldSnapshot, expecting text: String) -> CaretRestore {
+        guard let element = snapshot.handle.element else { return .unreadable }
+        let caret = NSRange(location: snapshot.reading.selectedRange.upperBound, length: 0)
+        guard let before = element.readText(),
+              confirmCaret(caret, at: caret.location, in: before, expecting: text) == .collapsed else { return .textChanged }
+        if element.readRange() == caret { return .collapsed }
+        guard element.setRange(caret), let value = element.readText(), let now = element.readRange() else { return .unreadable }
+        return confirmCaret(now, at: caret.location, in: value, expecting: text)
     }
 
-    // A wrapper's descendants may contain unrelated fields or static text.
-    static func supportsTextInput(role: String) -> Bool {
-        [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role)
-    }
-
-    static func isFocused(_ snapshot: FieldSnapshot) -> Bool {
-        guard !IsSecureEventInputEnabled(),
-              case .element(let element) = focusedElement(),
-              snapshot.handle.matches(.ax(element)) else { return false }
-        _ = AXBudget.prepare(element)
-        return !isSecure(element) && !hasMarkedText(element) && !AXBudget.expired
-    }
-
-    private static func intValue(_ element: AXUIElement, _ attr: CFString) -> Int? {
-        (copy(element, attr) as? NSNumber)?.intValue
-    }
-
-    private static func selectedString(_ element: AXUIElement, range: NSRange, value: String) -> String {
-        if let selected = string(element, kAXSelectedTextAttribute as CFString), !selected.isEmpty {
-            return selected
-        }
-        if range.length > 0, let slice = stringForRange(element, range), !slice.isEmpty {
-            return slice
-        }
-        let clamped = range.clamped(in: value)
-        guard clamped.length > 0 else { return "" }
-        return (value as NSString).substring(with: clamped)
-    }
-
-    private static func stringForRange(_ element: AXUIElement, _ range: NSRange) -> String? {
-        guard range.location >= 0, (0...AXBudget.textLimit).contains(range.length),
-              AXBudget.prepare(element) else { return nil }
-        var cf = CFRange(location: range.location, length: range.length)
-        guard let ax = AXValueCreate(.cfRange, &cf) else { return nil }
-        var value: AnyObject?
-        let err = AXUIElementCopyParameterizedAttributeValue(
-            element,
-            kAXStringForRangeParameterizedAttribute as CFString,
-            ax,
-            &value
-        )
-        guard err == .success else { return nil }
-        return value as? String
-    }
-
-    /// Web and AppKit views expose the marker attribute while idle, so its
-    /// presence is not composition — treating it as such no-op'd every convert.
-    private static func hasMarkedText(_ element: AXUIElement) -> Bool {
-        guard let marked = string(element, "AXMarkedText" as CFString) else { return false }
-        return !marked.isEmpty
-    }
-
-    private static func isSecure(_ element: AXUIElement) -> Bool {
-        string(element, kAXSubroleAttribute as CFString) == (kAXSecureTextFieldSubrole as String)
-    }
-
-    private static func selectedRange(_ element: AXUIElement) -> NSRange? {
-        guard let raw = copy(element, kAXSelectedTextRangeAttribute as CFString) else { return nil }
-        var range = CFRange()
-        guard CFGetTypeID(raw) == AXValueGetTypeID(),
-              AXValueGetValue(raw as! AXValue, .cfRange, &range)
-        else { return nil }
-        return NSRange(location: range.location, length: range.length)
-    }
-
-    private static func setRange(_ element: AXUIElement, _ range: NSRange) -> Bool {
-        var cf = CFRange(location: range.location, length: range.length)
-        guard let ax = AXValueCreate(.cfRange, &cf) else { return false }
-        return set(element, kAXSelectedTextRangeAttribute as CFString, ax)
-    }
-
-    private static func copy(_ element: AXUIElement, _ attr: CFString) -> AnyObject? {
-        guard AXBudget.prepare(element) else { return nil }
-        var value: AnyObject?
-        guard AXUIElementCopyAttributeValue(element, attr, &value) == .success else { return nil }
-        return value
-    }
-
-    private static func string(_ element: AXUIElement, _ attr: CFString) -> String? {
-        copy(element, attr) as? String
-    }
-
-    private static func set(_ element: AXUIElement, _ attr: CFString, _ value: CFTypeRef) -> Bool {
-        AXBudget.prepare(element) && AXUIElementSetAttributeValue(element, attr, value) == .success
+    static func confirmCaret(_ range: NSRange, at location: Int, in value: String, expecting text: String) -> CaretRestore {
+        guard range.length == 0 else { return .selectionHeld }
+        guard range.location == location else { return .wrongPosition }
+        let length = text.utf16.count
+        guard length > 0, location >= length, location <= value.utf16.count,
+              let slice = Range(NSRange(location: location - length, length: length), in: value),
+              value[slice] == text else { return .textChanged }
+        return .collapsed
     }
 }

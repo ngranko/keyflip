@@ -1,16 +1,17 @@
-import ApplicationServices
+import AppKit
 import LayoutConversion
 
-/// The live Accessibility element a reading came from.
-///
-/// Only `FieldAccess` dereferences it. A reading replayed in a test carries
-/// `.none`, and every write against that declines rather than reaching for an
-/// element that was never there.
 struct FieldHandle {
     let element: AXUIElement?
-
     static func ax(_ element: AXUIElement) -> FieldHandle { FieldHandle(element: element) }
     static var none: FieldHandle { FieldHandle(element: nil) }
+
+    // Non-activating panels can receive keys while another app stays frontmost.
+    var application: NSRunningApplication? {
+        var pid: pid_t = 0
+        guard let element, AXUIElementGetPid(element, &pid) == .success else { return nil }
+        return NSRunningApplication(processIdentifier: pid)
+    }
 
     func matches(_ other: FieldHandle) -> Bool {
         guard let element, let other = other.element else { return false }
@@ -24,27 +25,15 @@ struct FieldSnapshot {
     var inputRevision: UInt64? = nil
 }
 
-/// What a trigger found under the caret. The cases carry the follow policy
-/// (ADR 0004): `field` converts, `noFocus` toggles, the rest are silent.
 enum FieldRead {
-    case field(FieldSnapshot)
-    case noFocus
-    case markedText
-    case secure
-    case unavailable
-    case unsupported
+    case field(FieldSnapshot), noFocus, markedText, secure, unavailable, unsupported
 
-    /// Whether the AX API answered at all. Every other case is a verdict about
-    /// the field; `unavailable` is a verdict about our own grant.
     var accessibilityAvailable: Bool {
         if case .unavailable = self { return false }
         return true
     }
 }
 
-/// Where a reading comes from. Accessibility in the app, a scripted list in
-/// tests — so the app behaviours the ADRs describe can be replayed without the
-/// app.
 protocol FieldReader {
     func read() -> FieldRead
     func isFocused(_ snapshot: FieldSnapshot) -> Bool
@@ -57,5 +46,6 @@ struct AXFieldReader: FieldReader {
             return AXBudget.expired ? .unsupported : result
         }
     }
+
     func isFocused(_ snapshot: FieldSnapshot) -> Bool { AXBudget.run { FieldAccess.isFocused(snapshot) } }
 }

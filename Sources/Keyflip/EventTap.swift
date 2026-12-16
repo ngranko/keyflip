@@ -1,51 +1,25 @@
 import AppKit
-import ApplicationServices
-import CoreGraphics
-import Foundation
 import LayoutConversion
 import os
 
-/// One filtering CGEvent tap drives the recognizer, the typing session, and
-/// the Set-trigger recorder.
-///
-/// Not an NSEvent monitor: those hand back a non-nil token even when the
-/// process is untrusted and will never deliver a keystroke, so `isActive`
-/// could not mean anything.
-///
-/// Everything here runs on the tap's own thread and must stay short. The one
-/// rule that outranks every feature: an event this app cannot deal with right
-/// now goes through untouched (ADR 0009).
 final class EventTap: @unchecked Sendable {
-    var onTrigger: (@MainActor (UInt64) -> Void)?
-
+    @MainActor var onTrigger: ((UInt64) -> Void)?
     let session = TypingSession { reset in
-        DebugLog.event(
-            "session cleared reason=\(reset.reason.rawValue) wasLive=\(reset.wasLive) " +
-            "mirroredUTF16=\(reset.mirroredUTF16) revision=\(reset.revision)"
-        )
+        DebugLog.event("session cleared reason=\(reset.reason.rawValue) wasLive=\(reset.wasLive) " +
+                       "mirroredUTF16=\(reset.mirroredUTF16) revision=\(reset.revision)")
     }
-    let recognizer: TriggerRecognizer
 
-    /// A panel left open — or an app that stalled with one open — must not go
-    /// on swallowing the keyboard.
-    private static let recordingLimit: TimeInterval = 60
-
+    private let recognizer: TriggerRecognizer
     private var port: TapPort!
-    private let lock = NSRecursiveLock()
-    /// Stamped before anything that could fail or wait, so it witnesses the
-    /// keystroke even when the rest of the callback declines to touch it.
+    private let lock = NSLock()
     private let lastKeyDown = OSAllocatedUnfairLock(initialState: TimeInterval(0))
-    private var recorder: Recorder?
-    private var recordingExpiry: TimeInterval = 0
-    private var onRecorded: ((Recorder.Result) -> Void)?
+    private let missedEvent = OSAllocatedUnfairLock(initialState: false)
+    private var recording: (recorder: Recorder, expiry: TimeInterval, report: (Recorder.Result) -> Void)?
 
     var isActive: Bool { port.isActive }
-
-    /// Given up on for this launch, rather than refused by the system.
     var isRetired: Bool { port.isRetired }
+    var secondsSinceKeyDown: TimeInterval { ProcessInfo.processInfo.systemUptime - lastKeyDown.withLock { $0 } }
 
-    /// What the live tap may do to an event, in the words the log uses. The
-    /// first question to ask of any report of stuck input.
     var modeDescription: String {
         switch port.mode {
         case .listenOnly: return "listen only"
@@ -54,255 +28,138 @@ final class EventTap: @unchecked Sendable {
         }
     }
 
-    private static let mask: CGEventMask =
-        (1 << CGEventType.keyDown.rawValue)
-        | (1 << CGEventType.keyUp.rawValue)
-        | (1 << CGEventType.flagsChanged.rawValue)
-        | (1 << CGEventType.leftMouseDown.rawValue)
-        | (1 << CGEventType.rightMouseDown.rawValue)
-        | (1 << CGEventType.otherMouseDown.rawValue)
-
     init(trigger: Trigger, interval: TimeInterval) {
         recognizer = TriggerRecognizer(trigger: trigger, interval: interval)
-        port = TapPort(mask: Self.mask, observationGap: { [weak self] in
-            self?.session.end(reason: .tapBusy)
-        }) { [weak self] type, event in
+        let events: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let mask = events.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+        port = TapPort(mask: mask, observationGap: { [weak self] in self?.invalidate(.tapBusy) }) { [weak self] type, event in
             guard let self else { return Unmanaged.passUnretained(event) }
-            return self.handle(type: type, event: event)
+            return self.handle(type, event) ? nil : Unmanaged.passUnretained(event)
         }
         NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.session.end(reason: .appActivated)
-            self?.cancelRecordingAfterAppSwitch()
+            self?.invalidate(.appActivated)
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                self?.stopRecording(reporting: .cancel)
+            }
             ElectronAccessibility.prepareFrontmost()
         }
     }
 
-    @discardableResult
-    func start() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        session.end(reason: .tapStarted)
-        witnessKeyDown()
-        return port.start(neededMode())
+    // A missed release must not leave the next key swallowed or complete an old double tap.
+    private func invalidate(_ reason: SessionResetReason) {
+        missedEvent.withLock { $0 = true }
+        session.end(reason: reason)
     }
 
-    /// Hands the tap over on evidence it is holding input; see `TapPort`.
+    @discardableResult
+    func start() -> Bool {
+        lock.withLock {
+            invalidate(.tapStarted)
+            lastKeyDown.withLock { $0 = ProcessInfo.processInfo.systemUptime }
+            return port.start(neededMode())
+        }
+    }
+
     func giveUp(_ reason: String) {
-        session.end(reason: .tapRetired)
+        invalidate(.tapRetired)
         port.giveUp(reason)
     }
 
-    /// How long since a keystroke reached this tap.
-    var secondsSinceKeyDown: TimeInterval {
-        ProcessInfo.processInfo.systemUptime - lastKeyDown.withLock { $0 }
-    }
-
-    /// Leaves the process with no way to touch anyone's input.
     func stop() {
-        lock.lock()
-        defer { lock.unlock() }
-        port.stop()
-        session.end(reason: .tapStopped)
-        stopRecording()
-        recognizer.reset()
+        lock.withLock {
+            port.stop()
+            invalidate(.tapStopped)
+            endRecording(.cancel)
+        }
     }
 
     func rearm() { port.rearm() }
 
     func setTrigger(_ trigger: Trigger) {
-        lock.lock()
-        recognizer.trigger = trigger
-        recognizer.reset()
-        lock.unlock()
-        matchModeToWork()
+        lock.withLock {
+            recognizer.trigger = trigger
+            matchModeToWork()
+        }
     }
 
-    /// What this app needs the tap to be allowed to do.
-    ///
-    /// A tap that may only listen cannot hold anyone's keyboard, whatever goes
-    /// wrong in this process (ADR 0009), so it is preferred wherever it will
-    /// do. Creating one raises the Input Monitoring dialog, but the access
-    /// itself rides on the Accessibility grant this app must have anyway to
-    /// read a field: with `ListenEvent` reset to undecided, this still
-    /// preflights true, and a process without Accessibility preflights false.
-    /// So the check is what decides, never the dialog — declining it costs
-    /// nothing today, and the day a macOS separates the two, this degrades to
-    /// an active tap by itself rather than losing the tap.
+    // Prefer a passive tap. Chords and recording must consume their key events.
     private func neededMode() -> CGEventTapOptions {
-        guard !mustDeleteEvents(), CGPreflightListenEventAccess() else { return .defaultTap }
-        return .listenOnly
+        if case .doubleTap = recognizer.trigger, recording == nil, CGPreflightListenEventAccess() { return .listenOnly }
+        return .defaultTap
     }
 
-    /// A chord trigger's key must fire without also typing its character, and
-    /// the Set-trigger panel swallows keys so binding ⌘Q does not quit the app
-    /// underneath it. A double-tap — the default — deletes nothing, ever.
-    private func mustDeleteEvents() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if recorder != nil { return true }
-        if case .chord = recognizer.trigger { return true }
-        return false
-    }
-
-    /// A tap cannot be given new powers, only replaced by one that has them.
     private func matchModeToWork() {
-        lock.lock()
-        defer { lock.unlock() }
         let wanted = neededMode()
         guard let mode = port.mode, mode != wanted else { return }
-        DebugLog.event("tap mode → \(wanted == .listenOnly ? "listen only" : "may delete")")
-        session.end(reason: .tapStopped)
+        invalidate(.tapStopped)
         port.replace(with: wanted)
     }
 
-    /// While recording, keystrokes go to the recorder and are swallowed, so
-    /// binding ⌘Q does not quit the app underneath the panel.
     func startRecording(interval: TimeInterval, onResult: @escaping (Recorder.Result) -> Void) {
-        lock.lock()
-        onRecorded = onResult
-        recorder = Recorder(interval: interval)
-        recordingExpiry = ProcessInfo.processInfo.systemUptime + Self.recordingLimit
-        lock.unlock()
-        matchModeToWork()
+        lock.withLock {
+            recognizer.reset()
+            recording = (Recorder(interval: interval), ProcessInfo.processInfo.systemUptime + 60, onResult)
+            matchModeToWork()
+        }
     }
 
-    private func cancelRecordingAfterAppSwitch() {
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
-        lock.lock()
-        endRecording(reporting: .cancel)
-        lock.unlock()
-        matchModeToWork()
+    func stopRecording(reporting result: Recorder.Result = .none) {
+        lock.withLock {
+            guard recording != nil else { return }
+            endRecording(result)
+            matchModeToWork()
+        }
     }
 
-    func stopRecording() {
-        lock.lock()
-        endRecording()
-        lock.unlock()
-        matchModeToWork()
+    private func endRecording(_ result: Recorder.Result) {
+        guard let recording else { return }
+        self.recording = nil
+        guard result != .none else { return }
+        // Replacing a tap from its own callback would stop the run loop serving it.
+        DispatchQueue.main.async { [weak self] in
+            self?.lock.withLock { self?.matchModeToWork() }
+            recording.report(result)
+        }
     }
 
-    private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        let passthrough = Unmanaged.passUnretained(event)
-        if type == .keyDown { witnessKeyDown() }
-
+    private func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
+        if type == .keyDown { lastKeyDown.withLock { $0 = ProcessInfo.processInfo.systemUptime } }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            DebugLog.event("tap disabled by \(type == .tapDisabledByTimeout ? "timeout" : "user input")")
-            session.end(reason: .tapDisabled)
+            invalidate(.tapDisabled)
             port.recoverFromDisable(type)
-            return passthrough
+            return false
         }
-
-        // Our own synthesized backspaces and text must not feed back into the
-        // typing mirror or the recognizer.
-        if event.getIntegerValueField(.eventSourceUserData) == KeyboardOutput.marker {
-            return passthrough
-        }
-
-        guard let tapEvent = TapEvent(type: type, event: event) else { return passthrough }
-
-        // Never wait for the lock: whoever holds it, the keystroke reaches the
-        // front app rather than queueing behind this process.
-        guard lock.try() else {
-            session.end(reason: .tapBusy)
-            return passthrough
-        }
+        guard event.getIntegerValueField(.eventSourceUserData) != KeyboardOutput.marker,
+              let input = TapEvent(type: type, event: event) else { return false }
+        // Never block a system event behind tap teardown (ADR 0009).
+        guard lock.try() else { invalidate(.tapBusy); return false }
         defer { lock.unlock() }
-        return decide(tapEvent, passing: passthrough)
+        missedEvent.withLock { missed in
+            if missed { recognizer.reset() }
+            missed = false
+        }
+        return shouldConsume(input, at: Double(event.timestamp) / 1e9)
     }
 
-    private func decide(
-        _ tapEvent: TapEvent,
-        passing passthrough: Unmanaged<CGEvent>
-    ) -> Unmanaged<CGEvent>? {
-        let now = ProcessInfo.processInfo.systemUptime
-        if recorder != nil {
-            return record(tapEvent, at: now, passing: passthrough)
+    private func shouldConsume(_ input: TapEvent, at time: TimeInterval) -> Bool {
+        if let recording {
+            guard ProcessInfo.processInfo.systemUptime < recording.expiry else { endRecording(.cancel); return false }
+            let result = recording.recorder.handle(input, at: time)
+            if result != .none { endRecording(result) }
+            return input.kind != .mouseDown
         }
-        let match = recognizer.handle(tapEvent, at: now)
-        if match == .consumed { return nil }
-        if match == .fired {
+        switch recognizer.handle(input, at: time) {
+        case .consumed: return true
+        case .none:
+            session.handle(input)
+            return false
+        case .fired:
             let revision = session.inputRevision
             DebugLog.event("trigger fired session=\(session.isLive)")
             DispatchQueue.main.async { [weak self] in self?.onTrigger?(revision) }
-            // Swallow a chord so ⌥L fires the trigger instead of typing "¬".
-            // A double-tap fires on a modifier release, which must pass through.
-            return tapEvent.kind == .keyDown ? nil : passthrough
+            return input.kind == .keyDown
         }
-        session.handle(tapEvent)
-        return passthrough
-    }
-
-    private func record(
-        _ tapEvent: TapEvent,
-        at now: TimeInterval,
-        passing passthrough: Unmanaged<CGEvent>
-    ) -> Unmanaged<CGEvent>? {
-        guard let recorder, now < recordingExpiry else {
-            DebugLog.event("recording outlived its panel → keys pass through")
-            endRecording(reporting: .cancel)
-            // Off this thread and out from under the lock: rebuilding the tap
-            // from inside its own callback would stop the run loop serving it.
-            DispatchQueue.main.async { [weak self] in self?.matchModeToWork() }
-            return passthrough
-        }
-        let result = recorder.handle(tapEvent, at: now)
-        if result != .none {
-            endRecording(reporting: result)
-            DispatchQueue.main.async { [weak self] in self?.matchModeToWork() }
-        }
-        return tapEvent.kind == .mouseDown ? passthrough : nil
-    }
-
-    private func witnessKeyDown() {
-        let now = ProcessInfo.processInfo.systemUptime
-        lastKeyDown.withLock { $0 = now }
-    }
-
-    /// Caller holds the lock.
-    private func endRecording(reporting result: Recorder.Result = .none) {
-        let report = onRecorded
-        recorder = nil
-        onRecorded = nil
-        recordingExpiry = 0
-        guard result != .none else { return }
-        DispatchQueue.main.async { report?(result) }
-    }
-}
-
-private extension TapEvent {
-    init?(type: CGEventType, event: CGEvent) {
-        let kind: Kind
-        switch type {
-        case .keyDown: kind = .keyDown
-        case .keyUp: kind = .keyUp
-        case .flagsChanged: kind = .flagsChanged
-        case .leftMouseDown, .rightMouseDown, .otherMouseDown: kind = .mouseDown
-        default: return nil
-        }
-        self.init(
-            kind: kind,
-            keyCode: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)),
-            flags: event.flags.rawValue,
-            characters: kind == .keyDown ? event.typedCharacters : "",
-            isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-        )
-    }
-}
-
-private extension CGEvent {
-    /// What the system resolved this keystroke to, layout and dead keys
-    /// already applied — no second guess at `UCKeyTranslate` needed.
-    var typedCharacters: String {
-        var length = 0
-        keyboardGetUnicodeString(maxStringLength: 0, actualStringLength: &length, unicodeString: nil)
-        guard length > 0, length <= 256 else { return "" }
-        var buffer = [UniChar](repeating: 0, count: length)
-        keyboardGetUnicodeString(maxStringLength: buffer.count, actualStringLength: &length, unicodeString: &buffer)
-        guard length <= buffer.count else { return "" }
-        return String(utf16CodeUnits: buffer, count: length)
     }
 }

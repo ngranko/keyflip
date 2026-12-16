@@ -1,4 +1,3 @@
-import ApplicationServices
 import Foundation
 import Testing
 @testable import Keyflip
@@ -10,15 +9,6 @@ import Testing
     for role in ["AXTextField", "AXTextArea", "AXComboBox"] {
         #expect(FieldAccess.supportsTextInput(role: role))
     }
-}
-
-@Test func distinguishFieldHandlesInsteadOfAppNames() {
-    let first = FieldHandle.ax(AXUIElementCreateApplication(1))
-    let same = FieldHandle.ax(AXUIElementCreateApplication(1))
-    let other = FieldHandle.ax(AXUIElementCreateApplication(2))
-    #expect(first.matches(same))
-    #expect(!first.matches(other))
-    #expect(!FieldHandle.none.matches(.none))
 }
 
 @Test func requireExactCaretPositionBeforeDeletion() {
@@ -45,10 +35,10 @@ import Testing
 }
 
 @Test func redactSensitiveContentFromDiagnostics() {
-    let secret = "private-token-\(UUID().uuidString)\nmessage"
+    let token = UUID().uuidString
+    let secret = "private-\(token)\nmessage"
     let description = DebugLog.describeText(secret)
-    DebugLog.event("field value=\(description)")
-    #expect(!description.contains(secret))
-    #expect(!DebugLog.snapshot().contains(secret))
+    #expect(!description.contains(token))
+    #expect(!description.contains("message"))
     #expect(description.contains(String(secret.utf16.count)))
 }

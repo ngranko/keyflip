@@ -35,60 +35,33 @@ public enum LayoutMapBuilder {
 
     public static func build(id: String, name: String, layoutData: Data) -> LayoutMap? {
         layoutData.withUnsafeBytes { raw -> LayoutMap? in
-            guard let base = raw.baseAddress else { return nil }
+            guard raw.count >= MemoryLayout<UCKeyboardLayout>.size, let base = raw.baseAddress else { return nil }
             let layout = base.assumingMemoryBound(to: UCKeyboardLayout.self)
             return build(id: id, name: name, layout: layout)
         }
     }
 
-    public static func build(
-        id: String,
-        name: String,
-        layout: UnsafePointer<UCKeyboardLayout>
-    ) -> LayoutMap {
-        let layers: [UInt32] = [0, KeyStroke.shiftMods]
-        let mainKeys = (UInt16(0)..<128).filter { !keypad.contains($0) }
-        let padKeys = (UInt16(0)..<128).filter { keypad.contains($0) }
-
-        var reverse: [String: KeyStroke] = [:]
-        var forward: [KeyStroke: String] = [:]
-        // Main keys first, so a character that sits on both wins from the one
-        // the user actually types it on rather than from the keypad.
-        for key in mainKeys + padKeys {
-            for mods in layers {
-                guard let s = translate(layout, key: key, mods: mods), s.count == 1 else { continue }
+    public static func build(id: String, name: String, layout: UnsafePointer<UCKeyboardLayout>) -> LayoutMap {
+        var map = LayoutMap(id: id, name: name, reverse: [:], forward: [:])
+        let keys = UInt16(0)..<128
+        // Prefer main keys when the same character also appears on the keypad.
+        for key in keys.filter({ !keypad.contains($0) }) + keys.filter(keypad.contains) {
+            for mods in [0, KeyStroke.shiftMods] {
+                guard let text = translate(layout, key: key, mods: mods), text.count == 1 else { continue }
                 let stroke = KeyStroke(key: key, mods: mods)
-                if reverse[s] == nil {
-                    reverse[s] = stroke
-                }
-                if forward[stroke] == nil {
-                    forward[stroke] = s
-                }
+                if map.reverse[text] == nil { map.reverse[text] = stroke }
+                map.forward[stroke] = text
             }
         }
-        return LayoutMap(id: id, name: name, reverse: reverse, forward: forward)
+        return map
     }
 
-    static func translate(
-        _ layout: UnsafePointer<UCKeyboardLayout>,
-        key: UInt16,
-        mods: UInt32
-    ) -> String? {
+    static func translate(_ layout: UnsafePointer<UCKeyboardLayout>, key: UInt16, mods: UInt32) -> String? {
         var dead: UInt32 = 0
-        var chars: [UniChar] = Array(repeating: 0, count: 8)
+        var chars = [UniChar](repeating: 0, count: 8)
         var len = 0
-        let err = UCKeyTranslate(
-            layout,
-            key,
-            UInt16(kUCKeyActionDisplay),
-            mods,
-            UInt32(LMGetKbdType()),
-            OptionBits(kUCKeyTranslateNoDeadKeysMask),
-            &dead,
-            8,
-            &len,
-            &chars
-        )
+        let err = UCKeyTranslate(layout, key, UInt16(kUCKeyActionDisplay), mods, UInt32(LMGetKbdType()),
+                                 OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead, chars.count, &len, &chars)
         guard err == noErr, len > 0 else { return nil }
         return String(utf16CodeUnits: chars, count: len)
     }

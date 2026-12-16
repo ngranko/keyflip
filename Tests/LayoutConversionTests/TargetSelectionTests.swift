@@ -1,117 +1,60 @@
 import Foundation
+import LayoutConversion
 import Testing
-@testable import LayoutConversion
 
-private func reading(
-    value: String,
-    caret: Int,
-    selectionLength: Int = 0,
-    selectedText: String = ""
-) -> FieldReading {
-    FieldReading(
-        app: "TestApp",
-        role: "AXTextArea",
-        value: value,
-        selectedRange: NSRange(location: caret, length: selectionLength),
-        selectedText: selectedText
-    )
-}
-
-private func session(typing text: String) -> TypingSession {
+private func choose(_ value: String, caret: Int, length: Int = 0, selected: String = "", typed: String = "") -> TargetVerdict {
+    let field = FieldReading(app: "Editor", role: "AXTextArea", value: value,
+                             selectedRange: NSRange(location: caret, length: length), selectedText: selected)
     let session = TypingSession()
-    for character in text {
-        session.handle(
-            TapEvent(kind: .keyDown, keyCode: 0x00, flags: 0, characters: String(character))
-        )
-    }
-    return session
+    if !typed.isEmpty { session.handle(.init(kind: .keyDown, keyCode: 0, flags: 0, characters: typed)) }
+    return TargetSelection.choose(in: field, session: session) { _ in }
 }
 
-private final class Notes {
-    var collected: [TargetNote] = []
-    func take(_ note: TargetNote) { collected.append(note) }
-}
-
-@discardableResult
-private func choose(
-    _ reading: FieldReading,
-    typing mirror: String = "",
-    notes: Notes = Notes()
-) -> TargetVerdict {
-    TargetSelection.choose(in: reading, session: session(typing: mirror), note: notes.take)
-}
-
-@Test func aSelectionWinsOutrightOverALiveSession() {
-    let verdict = choose(
-        reading(
-            value: "привет мир",
-            caret: 0,
-            selectionLength: 6,
-            selectedText: "привет"
-        ),
-        typing: "агдд"
-    )
+@Test func preferExplicitSelectionOverFreshTyping() {
+    let verdict = choose("привет мир", caret: 0, length: 6, selected: "привет", typed: "агдд")
     #expect(verdict == .field(Target(text: "привет", range: NSRange(location: 0, length: 6))))
 }
 
-@Test func aSelectedRangeWithNoTextIsSlicedFromTheValue() {
-    let verdict = choose(reading(value: "hello world", caret: 6, selectionLength: 5))
+@Test(arguments: [5, 99])
+func recoverSelectionFromAvailableFieldText(length: Int) {
+    let verdict = choose("hello world", caret: 6, length: length)
     #expect(verdict == .field(Target(text: "world", range: NSRange(location: 6, length: 5))))
 }
 
-@Test func aSelectedRangeRunningPastTheValueIsClamped() {
-    let verdict = choose(reading(value: "hello", caret: 3, selectionLength: 99))
-    #expect(verdict == .field(Target(text: "lo", range: NSRange(location: 3, length: 2))))
+@Test func leaveOldWordsAloneWithoutFreshText() {
+    #expect(choose("hello", caret: 5) == .none)
+    #expect(choose("hello  ", caret: 7, typed: "  ") == .none)
 }
 
-@Test func aDeadSessionWithNoSelectionHasNoTarget() {
-    let notes = Notes()
-    let verdict = choose(reading(value: "hello", caret: 5), notes: notes)
-    #expect(verdict == TargetVerdict.none)
-    #expect(notes.collected == [.noTarget(sessionLive: false)])
+@Test(arguments: [
+    ("focal-length-data-агдд", 22, "агдд", "агдд", 18),
+    ("hello world", 8, "hello wo", "wo", 6),
+    ("🙂 hello,  ", 11, "🙂 hello,  ", "hello,", 3),
+    ("ghjgf", 5, "earlier ghjgf", "ghjgf", 0),
+])
+func targetOnlyTheFreshRunBeforeTheCaret(_ value: String, caret: Int, typed: String, word: String, start: Int) {
+    let verdict = choose(value, caret: caret, typed: typed)
+    #expect(verdict == .field(Target(text: word, range: NSRange(location: start, length: word.utf16.count))))
 }
 
-/// ADR 0008, from the log: `focal-length-data-` was already in the field and
-/// the session typed `агдд`. The run is one hyphenated token, so without the
-/// clip the whole identifier converts and the vote drags it the wrong way.
-@Test func theSessionClipsARunItOnlyFinished() {
-    let field = reading(value: "focal-length-data-агдд", caret: 22)
-    let verdict = choose(field, typing: "агдд")
-    #expect(verdict == .field(Target(text: "агдд", range: NSRange(location: 18, length: 4))))
+@Test func rejectAContradictoryField() {
+    #expect(choose("hello world", caret: 11, typed: "xyz") == .unusable)
 }
 
-/// ADR 0007: Zen reports a caret running behind its own value. The mirror is
-/// not at the end of the field either, so erasing by its count would eat text
-/// it never saw.
-@Test func aCaretPointingSomewhereElseEntirelyRewritesNothing() {
-    let notes = Notes()
-    let verdict = choose(reading(value: "hello world", caret: 11), typing: "xyz", notes: notes)
-    #expect(verdict == .unusable)
-    #expect(notes.collected == [.caretDisagreed(field: "rld", mirror: "xyz", keptMirror: false)])
+@Test(arguments: [3, 15])
+func trustTypingWhenOnlyTheCaretDisagrees(caret: Int) {
+    let verdict = choose("привет ghbdtn", caret: caret, typed: "ghbdtn")
+    #expect(verdict == .mirror(text: "ghbdtn", trailing: ""))
 }
 
-/// The same disagreement, but the mirror *is* the end of the field: the caret
-/// is the liar, and keystrokes use the real one.
-@Test func aLyingCaretOverAMirrorAtTheEndFallsToTheMirror() {
-    let notes = Notes()
-    let verdict = choose(reading(value: "abcполе", caret: 3), typing: "поле", notes: notes)
-    #expect(verdict == .mirror(text: "поле", trailing: ""))
-    #expect(notes.collected == [.caretDisagreed(field: "abc", mirror: "оле", keptMirror: true)])
+@Test func convertTheWholeTypedWordWhenTheEditorExposesOnlyItsSuffix() {
+    #expect(choose("(", caret: 1, typed: "Ищщдуфт(") == .mirror(text: "Ищщдуфт(", trailing: ""))
 }
 
-/// ADR 0006: Monaco resyncs mid-word and answers with one `(` where the line
-/// reads `Ищщдуфт(`. Both witnesses agree over the character they share, so
-/// only the run reaching past the value's start tells them apart.
-@Test func aValueHoldingOnlyTheTailOfTheRunFallsToTheMirror() {
-    let notes = Notes()
-    let verdict = choose(reading(value: "(", caret: 1), typing: "Ищщдуфт(", notes: notes)
-    #expect(verdict == .mirror(text: "Ищщдуфт(", trailing: ""))
-    #expect(notes.collected == [.fieldHidesStartOfRun(mirror: "Ищщдуфт(")])
-}
-
-/// The mirror keeps its trailing space so the run before it can be found, and
-/// hands both halves over for the keystroke path to erase.
-@Test func theMirrorHandsOverTheTrailingSpaceItKept() {
-    let verdict = choose(reading(value: "", caret: 0), typing: "ghbdtn ")
-    #expect(verdict == .mirror(text: "ghbdtn", trailing: " "))
+@Test func allowWholeFieldWritesOnlyWhenNoOtherTextWouldBeAffected() {
+    let range = NSRange(location: 1, length: 4)
+    #expect(range.spansEverything(in: " word\n"))
+    #expect(!range.spansEverything(in: "xword "))
+    #expect(!range.spansEverything(in: " word!"))
+    #expect(!range.spansEverything(in: "word"))
 }

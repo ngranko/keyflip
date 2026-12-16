@@ -1,167 +1,89 @@
 import AppKit
-import ApplicationServices
-import Foundation
 
-/// A 500-line ring in memory, mirrored to ~/Library/Logs/Keyflip.log.
-///
-/// File writes run on a background queue so they cannot stall the event tap.
 enum DebugLog {
-    static let fileURL: URL = {
-        let logs = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Logs", isDirectory: true)
-        try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
-        return logs.appendingPathComponent("Keyflip.log")
-    }()
-
+    static let fileURL = URL.libraryDirectory.appending(path: "Logs/Keyflip.log")
     private static let store = Store()
 
-    static var onChange: (@Sendable () -> Void)? {
-        get { store.onChange }
-        set { store.onChange = newValue }
-    }
-
     static func event(_ message: String) {
-        let stamp = ISO8601DateFormatter.string(
-            from: Date(),
-            timeZone: .current,
-            formatOptions: [.withInternetDateTime, .withFractionalSeconds]
-        )
-        store.append("\(stamp)  \(message)")
+        store.append("\(Date().ISO8601Format(.iso8601(timeZone: .current, includingFractionalSeconds: true)))  \(message)")
     }
 
-    static func snapshot() -> String {
-        store.snapshot()
-    }
+    static func snapshot() -> String { store.snapshot() }
 
-    static func describeText(_ text: String) -> String {
-        "<redacted; \(text.utf16.count) UTF-16 units>"
-    }
+    static func describeText(_ text: String) -> String { "<redacted; \(text.utf16.count) UTF-16 units>" }
 
     private final class Store: @unchecked Sendable {
         private let lock = NSLock()
         private var lines: [String] = []
         private let io = DispatchQueue(label: "local.Keyflip.debuglog", qos: .utility)
 
-        /// Only Keyflip itself mirrors to disk. Every process on this machine
-        /// shares the one log, and a test run's lines are shaped exactly like
-        /// production events in the file read to diagnose real conversions —
-        /// the test host is `swiftpm-testing-helper`, whether it runs from the
-        /// bundle or from `swift run`. The in-memory ring still fills, so the
-        /// menu's log window still shows everything either way.
-        private static let isTheApp = ProcessInfo.processInfo.processName == "Keyflip"
-
-        /// Touched only from `io`, which is serial.
+        // Only the running app may truncate the shared log. Tests keep diagnostics in memory.
         private lazy var file: RotatingLogFile? = {
-            guard Self.isTheApp else { return nil }
-            return try? RotatingLogFile(url: DebugLog.fileURL)
+            guard ProcessInfo.processInfo.processName == "Keyflip" else { return nil }
+            try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            return try? RotatingLogFile(url: fileURL)
         }()
 
-        var onChange: (@Sendable () -> Void)? {
-            get { lock.withLock { _onChange } }
-            set { lock.withLock { _onChange = newValue } }
-        }
-        private var _onChange: (@Sendable () -> Void)?
-
         func append(_ line: String) {
-            let notify: (@Sendable () -> Void)? = lock.withLock {
+            lock.withLock {
                 lines.append(line)
-                if lines.count > 500 {
-                    lines.removeFirst(lines.count - 500)
-                }
-                return _onChange
+                if lines.count > 500 { lines.removeFirst() }
             }
-            io.async { [self] in
-                try? file?.append(line)
-            }
-            notify?()
+            io.async { [self] in try? file?.append(line) }
         }
 
-        func snapshot() -> String {
-            lock.withLock { lines.joined(separator: "\n") }
-        }
+        func snapshot() -> String { lock.withLock { lines.joined(separator: "\n") } }
     }
 }
 
 @MainActor
-enum DebugLogWindow {
-    private static var panel: NSPanel?
-    private static var view: NSTextView?
-    private static let reveal = Reveal()
+final class DebugLogWindow: NSObject, NSWindowDelegate {
+    private static let shared = DebugLogWindow()
+    private let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 640, height: 360),
+                                styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+    private let scroll = NSTextView.scrollableTextView()
+    private var timer: Timer?
 
     static func show() {
-        if panel == nil {
-            let panel = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 640, height: 360),
-                styleMask: [.titled, .closable, .resizable],
-                backing: .buffered,
-                defer: false
-            )
-            panel.title = "Keyflip debug log"
-            panel.isFloatingPanel = true
-            panel.level = .floating
-            panel.hidesOnDeactivate = false
-            panel.isReleasedWhenClosed = false
-
-            let scroll = NSScrollView()
-            scroll.hasVerticalScroller = true
-            scroll.borderType = .noBorder
-            scroll.translatesAutoresizingMaskIntoConstraints = false
-
-            let text = NSTextView(frame: scroll.bounds)
-            text.isEditable = false
-            text.isSelectable = true
-            text.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-            text.textContainerInset = NSSize(width: 8, height: 8)
-            text.minSize = NSSize(width: 0, height: 0)
-            text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-            text.isVerticallyResizable = true
-            text.isHorizontallyResizable = false
-            text.autoresizingMask = [.width]
-            if let container = text.textContainer {
-                container.containerSize = NSSize(width: scroll.contentSize.width, height: CGFloat.greatestFiniteMagnitude)
-                container.widthTracksTextView = true
-            }
-            scroll.documentView = text
-
-            let button = NSButton(title: "Reveal log file", target: reveal, action: #selector(Reveal.reveal))
-            button.bezelStyle = .rounded
-            button.translatesAutoresizingMaskIntoConstraints = false
-
-            panel.contentView?.addSubview(scroll)
-            panel.contentView?.addSubview(button)
-            if let content = panel.contentView {
-                NSLayoutConstraint.activate([
-                    button.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-                    button.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -10),
-                    scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-                    scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                    scroll.topAnchor.constraint(equalTo: content.topAnchor),
-                    scroll.bottomAnchor.constraint(equalTo: button.topAnchor, constant: -8),
-                ])
-            }
-
-            self.panel = panel
-            self.view = text
-            DebugLog.onChange = {
-                DispatchQueue.main.async { DebugLogWindow.refresh() }
-            }
-        }
         NSApp.activate(ignoringOtherApps: true)
-        panel?.makeKeyAndOrderFront(nil)
-        refresh()
+        shared.panel.makeKeyAndOrderFront(nil)
+        shared.refresh()
+        // Coalesce bursts while visible. A closed window should add no work to the event tap.
+        shared.timer?.invalidate()
+        shared.timer = Timer.scheduledTimer(timeInterval: 0.25, target: shared,
+                                           selector: #selector(refresh), userInfo: nil, repeats: true)
     }
 
-    private static func refresh() {
-        guard panel?.isVisible == true, let view else { return }
-        view.string = DebugLog.snapshot()
-        view.scrollToEndOfDocument(nil)
+    private override init() {
+        super.init()
+        panel.title = "Keyflip debug log"
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.delegate = self
+        let text = scroll.documentView as? NSTextView
+        text?.isEditable = false
+        text?.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        text?.textContainerInset = NSSize(width: 8, height: 8)
+        let button = NSButton(title: "Reveal log file", target: self, action: #selector(reveal))
+        button.setFrameOrigin(NSPoint(x: 12, y: 10))
+        scroll.frame = NSRect(x: 0, y: 48, width: 640, height: 312)
+        scroll.autoresizingMask = [.width, .height]
+        panel.contentView?.addSubview(scroll)
+        panel.contentView?.addSubview(button)
+        panel.center()
     }
 
-    private final class Reveal: NSObject {
-        @objc func reveal() {
-            NSWorkspace.shared.activateFileViewerSelecting([DebugLog.fileURL])
-        }
+    func windowWillClose(_ notification: Notification) { timer?.invalidate() }
+
+    @objc private func refresh() {
+        let log = DebugLog.snapshot()
+        guard let text = scroll.documentView as? NSTextView, text.string != log else { return }
+        text.string = log
+        text.scrollToEndOfDocument(nil)
     }
+
+    @objc private func reveal() { NSWorkspace.shared.activateFileViewerSelecting([DebugLog.fileURL]) }
 }
 
 func axName(_ err: AXError) -> String {

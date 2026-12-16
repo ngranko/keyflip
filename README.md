@@ -24,6 +24,11 @@ unchanged. A terminal rewrite uses only text observed during an uninterrupted
 typing session; text entered before launch or before moving the caret must be
 retyped or selected in a field that exposes its selection.
 
+Zed selections use a temporary Copy operation because Zed does not expose the
+editor selection through Accessibility. Keyflip restores the previous clipboard
+contents before typing the replacement. Multiple selections and Zed's automatic
+current-line copies are skipped.
+
 Terminal writes are best effort because terminals do not confirm their contents.
 Keyflip skips fields over 65,536 UTF-16 units and synthesized replacements over
 4,096 UTF-16 units. The debug log records outcomes and session reset reasons,

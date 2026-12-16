@@ -3,7 +3,7 @@ import LayoutConversion
 @MainActor
 final class RewriteTransaction {
     private let snapshot: FieldSnapshot
-    private let revision: UInt64
+    let revision: UInt64
     private let session: TypingSession
     private let reader: FieldReader
     private let completion: (RewriteOutcome) -> Void

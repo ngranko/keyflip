@@ -1,132 +1,83 @@
 import Foundation
 import LayoutConversion
 
-@MainActor
 extension FieldRewriter {
-    private func matchesMirror(_ text: String, run: (text: String, trailing: String)) -> Bool {
-        text == run.text || text == run.text + run.trailing
+    func typeOverMirror(_ run: (text: String, trailing: String), as output: String, in snapshot: FieldSnapshot,
+                        then completion: @escaping (RewriteOutcome) -> Void) {
+        guard begin(in: snapshot, then: completion) else { return }
+        let original = run.text + run.trailing
+        let field = snapshot.reading
+        guard field.selectedRange.length == 0, field.selectedText.isEmpty,
+              session.lastRun.map({ $0.text + $0.trailing == original }) == true else { return finish(.failed) }
+        let length = original.utf16.count
+        let range = NSRange(location: field.value.utf16.count - length, length: length)
+        let edit = Edit(snapshot: snapshot, target: Target(text: original, range: range), output: output + run.trailing)
+        // Some editors count offsets without line breaks. Accept either caret after the rewrite.
+        let reported = field.selectedRange.location - length
+        post(edit, deleting: original.count, anchor: field.value.hasSuffix(original) ? range : nil,
+             reported: reported, unverified: field.value.isEmpty)
     }
 
-    func retypeAtConfirmedCaret(
-        _ target: Target, as output: String, in snapshot: FieldSnapshot,
-        then done: @escaping (RewriteOutcome) -> Void
-    ) -> Bool {
-        let reading = snapshot.reading
-        guard let run = session.lastRun,
-              reading.selectedText.isEmpty, reading.selectedRange.length == 0,
-              target.range.upperBound == reading.selectedRange.location,
-              matchesMirror(target.text, run: run),
-              target.range.location >= 0, target.range.upperBound <= reading.value.utf16.count,
-              (reading.value as NSString).substring(with: target.range) == target.text else { return false }
-        // No selection has been queued on this path, so there is nothing to
-        // wait for before the existing caret and ownership checks run.
-        typeBlindFromMirror(target, as: output, in: snapshot, then: done)
-        return true
+    func typeOverCopiedSelection(_ text: String, in snapshot: FieldSnapshot,
+                                 then completion: @escaping (RewriteOutcome) -> Void) {
+        guard begin(in: snapshot, then: completion) else { return }
+        let target = Target(text: "", range: snapshot.reading.selectedRange)
+        post(Edit(snapshot: snapshot, target: target, output: text), deleting: 0, anchor: nil, unverified: true)
     }
 
-    /// The rungs below a write, for a field that reads but will not take one.
-    func retype(
-        _ target: Target,
-        as output: String,
-        in snapshot: FieldSnapshot,
-        then done: @escaping (RewriteOutcome) -> Void
-    ) {
-        guard !typeOverSelection(target, as: output, in: snapshot, via: .ourSelection, then: done) else {
-            return
+    func retype(_ edit: Edit, allowFastPath: Bool = false) {
+        let range = edit.target.range
+        let field = edit.reading
+        // Only a known refusal can reach this point without queuing a selection first.
+        if allowFastPath, field.selectedText.isEmpty, field.selectedRange == NSRange(location: range.upperBound, length: 0),
+           matchesMirror(edit), let slice = Range(range, in: field.value), field.value[slice] == edit.target.text {
+            return eraseAtCaret(edit)
         }
-        guard canContinue() else { done(.failed); return }
-        // A failed selection readback can still have queued a selection in the
-        // editor. Let it land before trusting a collapsed caret for backspaces.
-        holdTrigger(for: Self.keySettle) { [weak self] in
-            self?.typeBlindFromMirror(target, as: output, in: snapshot, then: done)
-        }
+        guard canContinue() else { return finish(.failed) }
+        if writer.select(edit.snapshot, range: range, expecting: edit.target.text) { return typeSelection(edit) }
+        awaitSelection(edit)
     }
 
-    /// Put the target under a selection the field agrees with and type over it:
-    /// no range arithmetic and no caret assumptions. The bool says whether this
-    /// rung took the rewrite, so the ladder stops here; `done` comes later,
-    /// once the keystrokes have settled.
-    func typeOverSelection(
-        _ target: Target,
-        as output: String,
-        in snapshot: FieldSnapshot,
-        via rung: Rung,
-        then done: @escaping (RewriteOutcome) -> Void
-    ) -> Bool {
-        guard canContinue(),
-              writer.select(snapshot, range: target.range, expecting: target.text),
-              canContinue(),
-              writer.typeKeys(deleting: 0, with: output)
-        else { return false }
-        DebugLog.event("replace via \(rung.rawValue) ok=true")
-        syncMirror(after: target.text, became: output)
-        settleKeys(
-            expecting: output,
-            in: snapshot.reading.app,
-            wasShowing: snapshot.reading.value,
-            replacing: target.range,
-            then: done
-        )
-        return true
-    }
-
-    private func typeBlindFromMirror(
-        _ target: Target,
-        as output: String,
-        in snapshot: FieldSnapshot,
-        attempt: Int = 0,
-        then done: @escaping (RewriteOutcome) -> Void
-    ) {
-        guard let typed = session.lastRun,
-              matchesMirror(target.text, run: typed) else {
-            DebugLog.event("keys skipped: no selection and no matching mirror")
-            done(.failed)
-            return
-        }
-        // Deleting by count against a stale selection would eat the whole run.
-        guard canContinue() else { done(.failed); return }
-        let caret = writer.restoreCaret(snapshot, expecting: typed.text + typed.trailing)
-        guard caret == .collapsed else {
-            recheckCaret(caret, target, as: output, in: snapshot, attempt: attempt, then: done)
-            return
-        }
-        let erase = typed.text.count + typed.trailing.count
-        let replacement = target.text == typed.text ? output + typed.trailing : output
-        guard canContinue(), writer.typeKeys(deleting: erase, with: replacement) else {
-            done(.failed)
-            return
-        }
-        DebugLog.event(
-            "replace via \(Rung.blindKeys.rawValue) erase=\(erase) ok=true " +
-            "after \(attempt) caret recheck(s)"
-        )
-        session.replaceTail(erase, with: replacement)
-        settleKeys(expecting: output, in: snapshot.reading.app, wasShowing: snapshot.reading.value, replacing: target.range, then: done)
-    }
-
-    /// Slack and Zen bridge Accessibility through another process and answer
-    /// a read from before the write that preceded it. Here that write is the
-    /// selection `select` just set, so the caret readback reports it held for
-    /// a few milliseconds after the caret has actually collapsed. Asking again
-    /// at once, even three times, stayed inside that window and abandoned the
-    /// rewrite; the user's second trigger, a second later, always worked.
-    private func recheckCaret(
-        _ caret: FieldAccess.CaretRestore,
-        _ target: Target,
-        as output: String,
-        in snapshot: FieldSnapshot,
-        attempt: Int,
-        then done: @escaping (RewriteOutcome) -> Void
-    ) {
-        guard attempt < Self.confirmAttempts else {
-            let why = String(describing: caret)
-            DebugLog.event("keys skipped: \(why) after \(attempt) recheck(s)")
-            done(.failed)
-            return
-        }
-        holdTrigger(for: Self.confirmInterval) { [weak self] in
-            self?.typeBlindFromMirror(target, as: output, in: snapshot, attempt: attempt + 1, then: done)
+    private func awaitSelection(_ edit: Edit, remaining: Int = 11) {
+        // Zen can deliver a queued selection during the backspaces even after 200 ms.
+        after(0.05) { [self] in
+            guard case .field(let fresh) = reader.read(), transaction?.owns(fresh) == true else { return finish(.failed) }
+            let field = fresh.reading
+            if !field.selectedText.isEmpty || field.selectedRange.length > 0 {
+                guard field.selectedRange == edit.target.range, field.selectedText == edit.target.text
+                else { return finish(.failed) }
+                return typeSelection(edit)
+            }
+            if remaining > 1 { return awaitSelection(edit, remaining: remaining - 1) }
+            eraseAtCaret(edit)
         }
     }
 
+    private func matchesMirror(_ edit: Edit) -> Bool {
+        guard let run = session.lastRun else { return false }
+        return edit.target.text == run.text + run.trailing
+    }
+
+    private func eraseAtCaret(_ edit: Edit, remaining: Int = confirmAttempts) {
+        guard matchesMirror(edit), canContinue() else { return finish(.failed) }
+        let result = writer.restoreCaret(edit.snapshot, expecting: edit.target.text)
+        if result == .collapsed {
+            return post(edit, deleting: edit.target.text.count, anchor: edit.target.range)
+        }
+        guard remaining > 0, result != .textChanged else { return finish(.failed) }
+        after(0.03) { self.eraseAtCaret(edit, remaining: remaining - 1) }
+    }
+
+    func typeSelection(_ edit: Edit) {
+        post(edit, deleting: 0, anchor: RewriteTarget.anchor(edit.target, in: edit.reading.value),
+             reported: edit.target.range.location)
+    }
+
+    private func post(_ edit: Edit, deleting count: Int, anchor: NSRange?, reported: Int? = nil, unverified: Bool = false) {
+        guard canContinue(), writer.typeKeys(deleting: count, with: edit.output) else { return finish(.failed) }
+        syncMirror(edit)
+        DebugLog.event("keys posted erase=\(count) app=\(edit.reading.app)")
+        let keys = PostedKeys(edit: edit, range: anchor, reported: reported, allowUnverified: unverified)
+        after(0.2) { self.audit(keys) }
+    }
 }

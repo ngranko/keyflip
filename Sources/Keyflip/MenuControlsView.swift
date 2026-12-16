@@ -21,7 +21,7 @@ class MenuControlsView: NSView {
 
     override func becomeFirstResponder() -> Bool {
         if focused?.acceptsHover != true {
-            focus(controls.first { $0.acceptsHover }, showOutline: NSApp.currentEvent?.type == .keyDown)
+            focus(controls.first { $0.acceptsHover }, showOutline: NSApp?.currentEvent?.type == .keyDown)
         }
         return true
     }

@@ -1,47 +1,36 @@
 import Foundation
 import LayoutConversion
 
-final class SettingsStore: @unchecked Sendable {
+final class SettingsStore {
     private let defaults: UserDefaults
-    private enum Key {
-        static let setupCompleted = "setupCompleted"
-        static let slotA = "slotA"
-        static let slotB = "slotB"
-        static let trigger = "trigger"
-        static let axWriteRefused = "axWriteRefused"
-    }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        defaults.removeObject(forKey: Key.axWriteRefused)
+        defaults.removeObject(forKey: "axWriteRefused")
     }
 
     var setupCompleted: Bool {
-        get { defaults.bool(forKey: Key.setupCompleted) }
-        set { defaults.set(newValue, forKey: Key.setupCompleted) }
+        get { defaults.bool(forKey: "setupCompleted") }
+        set { defaults.set(newValue, forKey: "setupCompleted") }
     }
 
     var slotA: String? {
-        get { defaults.string(forKey: Key.slotA) }
-        set { defaults.set(newValue, forKey: Key.slotA) }
+        get { defaults.string(forKey: "slotA") }
+        set { defaults.set(newValue, forKey: "slotA") }
     }
 
     var slotB: String? {
-        get { defaults.string(forKey: Key.slotB) }
-        set { defaults.set(newValue, forKey: Key.slotB) }
+        get { defaults.string(forKey: "slotB") }
+        set { defaults.set(newValue, forKey: "slotB") }
     }
 
     var trigger: Trigger {
         get {
-            guard let data = defaults.data(forKey: Key.trigger),
-                  let value = try? JSONDecoder().decode(Trigger.self, from: data)
-            else { return .default }
-            return value
+            guard let data = defaults.data(forKey: "trigger") else { return .default }
+            return (try? JSONDecoder().decode(Trigger.self, from: data)) ?? .default
         }
         set {
-            if let data = try? JSONEncoder().encode(newValue) {
-                defaults.set(data, forKey: Key.trigger)
-            }
+            if let data = try? JSONEncoder().encode(newValue) { defaults.set(data, forKey: "trigger") }
         }
     }
 
@@ -51,26 +40,11 @@ final class SettingsStore: @unchecked Sendable {
     }
 
     func seedIfNeeded(layouts: [InputSourceInfo]) {
-        if let a = slotA, let b = slotB, a != b { return }
-        let abc = layouts.first { $0.id == "com.apple.keylayout.ABC" }
-        let rus = layouts.first { $0.id == "com.apple.keylayout.RussianWin" }
-        if let abc, let rus {
-            slotA = abc.id
-            slotB = rus.id
-            return
-        }
-        guard layouts.count >= 2 else { return }
-        slotA = layouts[0].id
-        slotB = layouts[1].id
-    }
-
-    func setSlotA(_ id: String) {
-        if id == slotB { return }
-        slotA = id
-    }
-
-    func setSlotB(_ id: String) {
-        if id == slotA { return }
-        slotB = id
+        guard pairIDs() == nil, layouts.count >= 2 else { return }
+        let preferred = ["com.apple.keylayout.ABC", "com.apple.keylayout.RussianWin"]
+        let ids = layouts.map(\.id)
+        let selected = preferred.allSatisfy(ids.contains) ? preferred : ids
+        slotA = selected[0]
+        slotB = selected[1]
     }
 }

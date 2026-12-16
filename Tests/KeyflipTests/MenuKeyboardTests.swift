@@ -4,64 +4,45 @@ import Testing
 
 @MainActor
 struct MenuKeyboardTests {
-    @Test func navigationSkipsBlockedLayoutsAndActivatesTheFocusedChoice() {
-        var selections: [Int] = []
-        let controls = (0..<4).map { index in
-            LayoutRow(title: "Layout \(index)", on: false, disabled: index == 1) { selections.append(index) }
-        }
-        let view = MenuControlsView()
-        view.registerControls(controls)
-        #expect(view.becomeFirstResponder())
-        #expect(!controls[0].keyboardFocused)
-        view.keyDown(with: press(125))
-        #expect(controls[0].keyboardFocused)
-        view.keyDown(with: press(124))
-        #expect(controls[2].keyboardFocused)
-        view.keyDown(with: press(49))
-        view.keyDown(with: press(124))
-        view.keyDown(with: press(36))
-        #expect(selections == [2, 3])
-        view.keyDown(with: press(123))
-        #expect(controls[2].keyboardFocused)
+    @Test func skipBlockedChoicesAndFreeThePreviousLayoutForTheOtherSlot() throws {
+        let suite = "KeyflipMenuTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pair = Pair(settings: SettingsStore(defaults: defaults), catalog: ScriptedCatalog(enabled: ["a", "b", "c"]))
+        let view = PairColumnsView(pair: pair)
+        _ = view.becomeFirstResponder()
+        for key in [Key.down, .right, .right, .space] { view.keyDown(with: press(key)) }
+        #expect(pair.slotA == "c")
+        #expect(pair.slotB == "b")
+        for key in [Key.left, .left, .enter] { view.keyDown(with: press(key)) }
+        #expect(pair.slotA == "c")
+        #expect(pair.slotB == "a")
     }
 
-    @Test func leavingASectionClearsFocusAndDisabledControlsCannotActivate() {
+    @Test func disablingTheFocusedLayoutPreventsKeyboardActivation() {
         var presses = 0
         let row = LayoutRow(title: "Layout", on: false, disabled: false) { presses += 1 }
         let view = MenuControlsView()
         view.registerControls([row])
-        #expect(view.becomeFirstResponder())
+        _ = view.becomeFirstResponder()
+        view.keyDown(with: press(.enter))
+        #expect(presses == 1)
         row.set(on: false, disabled: true)
-        view.activateFocusedControl()
-        #expect(presses == 0)
-        #expect(!view.acceptsFirstResponder)
-        #expect(view.resignFirstResponder())
-        #expect(!row.keyboardFocused)
-    }
-
-    @Test func menuNavigationAndModifiedKeysRemainWithAppKit() {
-        let view = MenuControlsView()
-        view.registerControls([HoverView(frame: .zero, action: {})])
-        #expect(view.becomeFirstResponder())
-        for code: UInt16 in [125, 126, 53] {
-            #expect(!view.handleNavigation(press(code)))
-        }
-        #expect(!view.handleNavigation(press(124, modifiers: .control)))
-        #expect(!view.handleNavigation(press(12, modifiers: .command)))
+        view.keyDown(with: press(.enter))
+        #expect(presses == 1)
     }
 
     @Test func exitingAnOldControlDoesNotClearTheNewFocus() {
-        let first = HoverView(frame: .zero, action: {})
-        let second = HoverView(frame: .zero, action: {})
+        var selections: [Int] = []
+        let first = HoverView(frame: .zero) { selections.append(1) }
+        let second = HoverView(frame: .zero) { selections.append(2) }
         let view = MenuControlsView()
         view.registerControls([first, second])
         first.mouseEntered(with: crossBoundary(.mouseEntered))
         second.mouseEntered(with: crossBoundary(.mouseEntered))
         first.mouseExited(with: crossBoundary(.mouseExited))
-        #expect(!first.keyboardFocused)
-        #expect(!second.keyboardFocused)
-        view.keyDown(with: press(124))
-        #expect(second.keyboardFocused)
+        view.keyDown(with: press(.space))
+        #expect(selections == [2])
     }
 
     private func crossBoundary(_ type: NSEvent.EventType) -> NSEvent {
@@ -70,9 +51,13 @@ struct MenuKeyboardTests {
                               trackingNumber: 0, userData: nil)!
     }
 
-    private func press(_ code: UInt16, modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
-        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+    private enum Key: UInt16 {
+        case enter = 36, space = 49, left = 123, right = 124, down = 125
+    }
+
+    private func press(_ key: Key) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
                         timestamp: 0, windowNumber: 0, context: nil, characters: "",
-                        charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
+                        charactersIgnoringModifiers: "", isARepeat: false, keyCode: key.rawValue)!
     }
 }

@@ -7,12 +7,10 @@ final class EditorModel: FieldReader, FieldWriter {
     var acceptsAX = true
     var leavesCaretAtStart = false
     var refusedCaretMoves = 0
-    private(set) var caretMoves = 0
     var dropNextInsertion = false
     var insertWithoutReplacing = false
     var delaysSelection = false
     private var deliveries: [() -> Void] = []
-    private(set) var keyWrites = 0
 
     init(_ text: String) { current = snapshot(reading(value: text, caret: text.utf16.count)) }
     func read() -> FieldRead { .field(current) }
@@ -26,10 +24,8 @@ final class EditorModel: FieldReader, FieldWriter {
     }
 
     func verify(_ snapshot: FieldSnapshot, range: NSRange, wrote text: String, over original: String) -> FieldAccess.WriteCheck {
-        let expected = (snapshot.reading.value as NSString).replacingCharacters(in: range, with: text)
-        if current.reading.value == expected { return .applied }
-        if current.reading.value == snapshot.reading.value { return .unchanged }
-        return .mangled(current.reading.value)
+        WriteVerification.classify(value: current.reading.value, selection: current.reading.selectedRange,
+                                   before: snapshot.reading.value, range: range, wrote: text, over: original)
     }
 
     func select(_ snapshot: FieldSnapshot, range: NSRange, expecting text: String) -> Bool {
@@ -48,7 +44,6 @@ final class EditorModel: FieldReader, FieldWriter {
     }
 
     func restoreCaret(_ snapshot: FieldSnapshot, expecting text: String) -> FieldAccess.CaretRestore {
-        caretMoves += 1
         if refusedCaretMoves > 0 { refusedCaretMoves -= 1; return .wrongPosition }
         current.reading.selectedRange = NSRange(location: snapshot.reading.selectedRange.upperBound, length: 0)
         current.reading.selectedText = ""
@@ -57,11 +52,12 @@ final class EditorModel: FieldReader, FieldWriter {
     }
 
     func typeKeys(deleting count: Int, with text: String) -> Bool {
-        keyWrites += 1
         deliveries.append {
             let selection = self.current.reading.selectedRange
             let remaining = max(0, count - (selection.length > 0 ? 1 : 0))
-            let range = NSRange(location: selection.location - remaining, length: selection.length + remaining)
+            let prefix = (self.current.reading.value as NSString).substring(to: selection.location)
+            let start = prefix.dropLast(remaining).utf16.count
+            let range = NSRange(location: start, length: selection.upperBound - start)
             self.apply(self.dropNextInsertion ? "" : text, to: range)
             self.dropNextInsertion = false
         }
@@ -81,5 +77,36 @@ final class ManualWait: Wait {
     private var callbacks: [() -> Void] = []
     func after(_ delay: TimeInterval, then work: @escaping () -> Void) { callbacks.append(work) }
     func advance() { if !callbacks.isEmpty { callbacks.removeFirst()() } }
-    func drain() { while !callbacks.isEmpty { advance() } }
+    func drain(delivering deliver: () -> Void = {}) {
+        while !callbacks.isEmpty {
+            deliver()
+            advance()
+        }
+        deliver()
+    }
+}
+
+@MainActor
+final class EditorScenario {
+    let editor: EditorModel
+    let session = TypingSession()
+    let wait = ManualWait()
+    let rewriter: FieldRewriter
+    var results: [RewriteOutcome] = []
+
+    init(_ text: String, typed: String? = nil, refusals: WriteRefusals = WriteRefusals()) {
+        editor = EditorModel(text)
+        rewriter = FieldRewriter(session: session, reader: editor, writer: editor, wait: wait, refusals: refusals)
+        session.handle(TapEvent(kind: .keyDown, keyCode: 0, flags: 0, characters: typed ?? text))
+    }
+
+    func rewrite(_ text: String, to output: String) {
+        let range = (editor.current.reading.value as NSString).range(of: text)
+        rewriter.rewrite(Target(text: text, range: range), to: output, in: editor.current) {
+            self.results.append($0)
+        }
+    }
+
+    func settle() { wait.drain(delivering: editor.deliver) }
+    func deliver() { editor.deliver(); wait.advance() }
 }

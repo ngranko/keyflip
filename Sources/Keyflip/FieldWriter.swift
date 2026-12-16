@@ -1,24 +1,10 @@
-import ApplicationServices
+import LayoutConversion
 import Foundation
 
-/// Everything the rung ladder does to a field, and nothing it decides.
-///
-/// Two adapters: Accessibility plus synthesized keystrokes in the app, and a
-/// scripted app in tests — so the behaviours ADR 0006 and 0007 were written
-/// against can be replayed without the app that taught them.
 protocol FieldWriter {
-    func replace(
-        _ snapshot: FieldSnapshot,
-        range: NSRange,
-        with newText: String
-    ) -> FieldAccess.WriteAttempt
+    func replace(_ snapshot: FieldSnapshot, range: NSRange, with newText: String) -> FieldAccess.WriteAttempt
 
-    func verify(
-        _ snapshot: FieldSnapshot,
-        range: NSRange,
-        wrote newText: String,
-        over original: String
-    ) -> FieldAccess.WriteCheck
+    func verify(_ snapshot: FieldSnapshot, range: NSRange, wrote newText: String, over original: String) -> FieldAccess.WriteCheck
 
     func select(_ snapshot: FieldSnapshot, range: NSRange, expecting text: String) -> Bool
     func restoreCaret(_ snapshot: FieldSnapshot, expecting text: String) -> FieldAccess.CaretRestore
@@ -26,20 +12,17 @@ protocol FieldWriter {
 }
 
 struct AXFieldWriter: FieldWriter {
-    func replace(
-        _ snapshot: FieldSnapshot,
-        range: NSRange,
-        with newText: String
-    ) -> FieldAccess.WriteAttempt {
-        AXBudget.run { FieldAccess.replace(snapshot, range: range, with: newText) }
+    let session: TypingSession
+
+    func replace(_ snapshot: FieldSnapshot, range: NSRange, with newText: String) -> FieldAccess.WriteAttempt {
+        AXBudget.run {
+            FieldAccess.replace(snapshot, range: range, with: newText) {
+                snapshot.inputRevision == session.inputRevision
+            }
+        }
     }
 
-    func verify(
-        _ snapshot: FieldSnapshot,
-        range: NSRange,
-        wrote newText: String,
-        over original: String
-    ) -> FieldAccess.WriteCheck {
+    func verify(_ snapshot: FieldSnapshot, range: NSRange, wrote newText: String, over original: String) -> FieldAccess.WriteCheck {
         AXBudget.run { FieldAccess.verify(snapshot, range: range, wrote: newText, over: original) }
     }
 
@@ -56,9 +39,6 @@ struct AXFieldWriter: FieldWriter {
     }
 }
 
-/// When the rewriter's waits elapse. The app waits on the main actor, where a
-/// rewrite has to settle in real time; a test runs the work at once, so a
-/// ten-step recovery poll costs nothing to exercise.
 @MainActor
 protocol Wait {
     func after(_ delay: TimeInterval, then work: @escaping () -> Void)

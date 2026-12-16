@@ -1,115 +1,67 @@
 import AppKit
 import LayoutConversion
 
-/// The pair, as two columns of the same layouts: pick one on each side, and
-/// the side that already holds a layout greys it out on the other.
 final class PairColumnsView: MenuControlsView {
-    private static let boxInset: CGFloat = 4
-    private static let topInset: CGFloat = 2
+    private let pair: Pair
+    private var rows: [(id: String, left: LayoutRow, right: LayoutRow)] = []
 
-    private let supported: Set<String>
-    private var rowsA: [String: LayoutRow] = [:]
-    private var rowsB: [String: LayoutRow] = [:]
-
-    init(
-        layouts: [InputSourceInfo],
-        slotA: String?,
-        slotB: String?,
-        supported: Set<String>,
-        onPickA: @escaping (String) -> Void,
-        onPickB: @escaping (String) -> Void
-    ) {
-        self.supported = supported
-        let rowHeight: CGFloat = 22
-        let width: CGFloat = 300
-        let pad: CGFloat = 8
-        let height = CGFloat(max(layouts.count, 1)) * rowHeight
-            + Self.topInset + pad + Self.boxInset * 2
-        super.init(frame: NSRect(x: 0, y: 0, width: width, height: height))
+    init(pair: Pair) {
+        self.pair = pair
+        let height = CGFloat(max(1, pair.enabledLayouts.count)) * 22 + 18
+        super.init(frame: NSRect(x: 0, y: 0, width: 300, height: height))
         autoresizingMask = [.width]
-
-        let cols = NSStackView()
-        cols.orientation = .horizontal
-        cols.distribution = .fillEqually
-        cols.spacing = 6
-        cols.translatesAutoresizingMaskIntoConstraints = false
-
-        let builtA = Self.column(layouts: layouts, selected: slotA, blocked: slotB, supported: supported, slot: "A", pick: onPickA)
-        let builtB = Self.column(layouts: layouts, selected: slotB, blocked: slotA, supported: supported, slot: "B", pick: onPickB)
-        rowsA = builtA.rows
-        rowsB = builtB.rows
-        registerControls(layouts.flatMap { [builtA.rows[$0.id], builtB.rows[$0.id]].compactMap { $0 } })
-        cols.addArrangedSubview(builtA.view)
-        cols.addArrangedSubview(builtB.view)
-
-        addSubview(cols)
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: height),
-            cols.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
-            cols.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
-            cols.topAnchor.constraint(equalTo: topAnchor, constant: Self.topInset),
-            cols.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -pad),
-        ])
+        for layout in pair.enabledLayouts {
+            let left = makeRow(layout, slot: "A", pick: pair.chooseSlotA)
+            let right = makeRow(layout, slot: "B", pick: pair.chooseSlotB)
+            rows.append((layout.id, left, right))
+        }
+        registerControls(rows.flatMap { [$0.left, $0.right] })
+        refresh()
     }
 
     required init?(coder: NSCoder) { nil }
 
-    func apply(slotA: String?, slotB: String?) {
-        for (id, row) in rowsA {
-            row.set(on: id == slotA, disabled: id == slotB || !supported.contains(id))
+    private func makeRow(_ layout: InputSourceInfo, slot: String, pick: @escaping (String) -> Void) -> LayoutRow {
+        let row = LayoutRow(title: layout.name, on: false, disabled: false) { [weak self] in
+            pick(layout.id)
+            self?.refresh()
         }
-        for (id, row) in rowsB {
-            row.set(on: id == slotB, disabled: id == slotA || !supported.contains(id))
+        row.setAccessibilityLabel("Layout \(slot): \(layout.name)")
+        row.toolTip = pair.supportsLayout(layout.id) ? layout.name : "Unsupported layout: \(layout.name)"
+        addSubview(row)
+        return row
+    }
+
+    private func refresh() {
+        for (id, left, right) in rows {
+            let unsupported = !pair.supportsLayout(id)
+            left.set(on: id == pair.slotA, disabled: unsupported || id == pair.slotB)
+            right.set(on: id == pair.slotB, disabled: unsupported || id == pair.slotA)
         }
     }
 
-    private static func column(
-        layouts: [InputSourceInfo],
-        selected: String?,
-        blocked: String?,
-        supported: Set<String>,
-        slot: String,
-        pick: @escaping (String) -> Void
-    ) -> (view: NSView, rows: [String: LayoutRow]) {
-        let box = ColumnBox()
-        box.translatesAutoresizingMaskIntoConstraints = false
-        box.layer?.cornerRadius = 8
-        box.refreshLayerColors()
+    private var columns: [NSRect] {
+        let width = (bounds.width - 22) / 2
+        return [8, width + 14].map { NSRect(x: $0, y: 8, width: width, height: bounds.height - 10) }
+    }
 
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.spacing = 0
-        stack.alignment = .leading
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        var rows: [String: LayoutRow] = [:]
-        for layout in layouts {
-            let row = LayoutRow(
-                title: layout.name,
-                on: layout.id == selected,
-                disabled: layout.id == blocked || !supported.contains(layout.id),
-                action: { pick(layout.id) }
-            )
-            row.setAccessibilityLabel("Layout \(slot): \(layout.name)")
-            row.toolTip = supported.contains(layout.id) ? layout.name : "Unsupported layout: \(layout.name)"
-            rows[layout.id] = row
-            stack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    override func layout() {
+        super.layout()
+        let boxes = columns
+        for (index, row) in rows.enumerated() {
+            let y = bounds.height - 6 - CGFloat(index + 1) * 22
+            row.left.frame = NSRect(x: boxes[0].minX + 4, y: y, width: boxes[0].width - 8, height: 22)
+            row.right.frame = row.left.frame.offsetBy(dx: boxes[1].minX - boxes[0].minX, dy: 0)
         }
-        if layouts.isEmpty {
-            let empty = NSTextField(labelWithString: "No layouts")
-            empty.textColor = .secondaryLabelColor
-            empty.font = .menuFont(ofSize: 13)
-            empty.alignment = .left
-            stack.addArrangedSubview(empty)
-            empty.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        for box in columns {
+            NSColor.labelColor.withAlphaComponent(0.05).setFill()
+            NSBezierPath(roundedRect: box, xRadius: 8, yRadius: 8).fill()
+            if rows.isEmpty {
+                ("No layouts" as NSString).draw(in: box.insetBy(dx: 5, dy: 5), withAttributes: [.foregroundColor: NSColor.secondaryLabelColor])
+            }
         }
-        box.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: boxInset),
-            stack.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -boxInset),
-            stack.topAnchor.constraint(equalTo: box.topAnchor, constant: boxInset),
-            stack.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -boxInset),
-        ])
-        return (box, rows)
     }
 }

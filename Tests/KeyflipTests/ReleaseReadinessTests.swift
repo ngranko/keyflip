@@ -25,8 +25,8 @@ import Testing
     #expect(LaunchAtLogin.change(status: .notRegistered, register: { throw denied }, unregister: {}) == .requiresApproval)
 }
 
+@available(macOS 15, *)
 @Test func loginApprovalRecognizesTheModernErrorDomain() {
-    guard #available(macOS 15, *) else { return }
     let denied = NSError(domain: SMAppServiceErrorDomain, code: Int(kSMErrorLaunchDeniedByUser))
     #expect(LaunchAtLogin.change(status: .notRegistered, register: { throw denied }, unregister: {}) == .requiresApproval)
 }

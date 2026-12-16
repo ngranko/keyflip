@@ -115,15 +115,12 @@ public enum TriggerMatch: Equatable, Sendable {
 }
 
 public final class TriggerRecognizer: @unchecked Sendable {
-    public var trigger: Trigger
+    public var trigger: Trigger { didSet { reset() } }
     public var interval: TimeInterval
-    private var lastFlags: UInt64 = 0
-    private var heldChord: UInt16?
-    private enum Pending {
-        case down(ModifierKey, isSecond: Bool)
-        case firstTap(ModifierKey, TimeInterval)
-    }
-    private var pending: Pending?
+    private var holdingChord = false
+    private var flags: UInt64 = 0
+    private var pressed: TimeInterval?
+    private var released: TimeInterval?
 
     public init(trigger: Trigger = .default, interval: TimeInterval) {
         self.trigger = trigger
@@ -131,128 +128,54 @@ public final class TriggerRecognizer: @unchecked Sendable {
     }
 
     public func reset() {
-        lastFlags = 0
-        heldChord = nil
-        pending = nil
+        holdingChord = false
+        flags = 0
+        pressed = nil
+        released = nil
     }
 
     public func handle(_ event: TapEvent, at time: TimeInterval) -> TriggerMatch {
         switch trigger {
-        case .doubleTap(let mod):
-            return handleDoubleTap(mod, event, at: time)
-        case .chord(let chord):
-            return handleChord(chord, event)
+        case .doubleTap(let key): return handleTap(key.flagBit, event, at: time)
+        case .chord(let chord): return handleChord(chord, event)
         }
     }
 
     private func handleChord(_ chord: Chord, _ event: TapEvent) -> TriggerMatch {
-        pending = nil
-        if event.keyCode == heldChord {
-            if event.kind == .keyUp { heldChord = nil; return .consumed }
-            if event.kind == .keyDown { return .consumed }
-        }
-        guard event.kind == .keyDown, !event.isRepeat else { return .none }
         guard event.keyCode == chord.keyCode else { return .none }
-        let relevant = Trigger.relevantModifiers
-        guard event.independentFlags & relevant == chord.modifiers & relevant else { return .none }
-        heldChord = event.keyCode
+        if holdingChord {
+            if event.kind == .keyUp { holdingChord = false; return .consumed }
+            return event.kind == .keyDown ? .consumed : .none
+        }
+        guard event.kind == .keyDown, !event.isRepeat,
+              (event.flags ^ chord.modifiers) & Trigger.relevantModifiers == 0 else { return .none }
+        holdingChord = true
         return .fired
     }
 
-    private func handleDoubleTap(_ want: ModifierKey, _ event: TapEvent, at time: TimeInterval) -> TriggerMatch {
-        if event.kind == .mouseDown { pending = nil; return .none }
-        if event.kind == .keyDown {
-            pending = nil
-            lastFlags = event.independentFlags
+    private func handleTap(_ bit: UInt64, _ event: TapEvent, at time: TimeInterval) -> TriggerMatch {
+        guard event.kind != .keyUp else { return .none }
+        let next = event.flags & Trigger.relevantModifiers
+        defer { flags = next }
+        guard event.kind == .flagsChanged, (flags | next) & ~bit == 0 else {
+            pressed = nil
+            released = nil
             return .none
         }
-        guard event.kind == .flagsChanged else { return .none }
-
-        let prev = lastFlags
-        let next = event.independentFlags
-        lastFlags = next
-
-        let bit = want.flagBit
-        let wasDown = prev & bit != 0
-        let isDown = next & bit != 0
-        let relevant = Trigger.relevantModifiers
-        let othersPrev = prev & ~bit & relevant
-        let othersNext = next & ~bit & relevant
-        if othersPrev != 0 || othersNext != 0 {
-            pending = nil
+        // Quartz can duplicate flags changes or omit the physical key code.
+        guard next != flags else { return .none }
+        if next == bit {
+            pressed = time
             return .none
         }
-
-        // Quartz often reports keyCode 0 on flagsChanged. Match the modifier
-        // bit, not the keycode. Ignore events that did not change this bit
-        // (duplicate tap+monitor deliveries, Caps Lock, Fn).
-        if wasDown == isDown {
+        defer { pressed = nil }
+        guard let pressed, time >= pressed, time - pressed <= interval else {
+            released = nil
             return .none
         }
-
-        if !wasDown && isDown {
-            if case .firstTap(let mod, let firstTime) = pending, mod == want, time - firstTime <= interval {
-                pending = .down(want, isSecond: true)
-            } else {
-                pending = .down(want, isSecond: false)
-            }
-            return .none
-        }
-        if wasDown && !isDown {
-            switch pending {
-            case .down(let mod, let isSecond) where mod == want:
-                if isSecond {
-                    pending = nil
-                    return .fired
-                }
-                pending = .firstTap(want, time)
-                return .none
-            default:
-                pending = nil
-                return .none
-            }
-        }
-        pending = nil
-        return .none
-    }
-}
-
-/// Watches raw events while the user is binding a new trigger: a double-tap of
-/// any of the three modifiers, or modifier(s) plus one key. Esc cancels.
-public final class Recorder: @unchecked Sendable {
-    private let doubleTaps: [(ModifierKey, TriggerRecognizer)]
-
-    public init(interval: TimeInterval) {
-        doubleTaps = ModifierKey.allCases.map {
-            ($0, TriggerRecognizer(trigger: .doubleTap($0), interval: interval))
-        }
-    }
-
-    public enum Result: Equatable, Sendable {
-        case none
-        case cancel
-        case captured(Trigger)
-    }
-
-    public func handle(_ event: TapEvent, at time: TimeInterval) -> Result {
-        if event.kind == .mouseDown { return .cancel }
-        if event.isRepeat { return .none }
-        if event.kind == .keyDown, event.keyCode == 0x35 {
-            return .cancel
-        }
-        for (mod, recognizer) in doubleTaps where recognizer.handle(event, at: time) == .fired {
-            return .captured(.doubleTap(mod))
-        }
-        guard event.kind == .keyDown, !Self.isModifierKey(event.keyCode) else { return .none }
-        let mods = event.independentFlags & Trigger.relevantModifiers
-        guard mods != 0 else { return .none }
-        return .captured(.chord(Chord(modifiers: mods, keyCode: event.keyCode)))
-    }
-
-    private static func isModifierKey(_ keyCode: UInt16) -> Bool {
-        // Command, Option, Control, plus Shift, Caps Lock, and Fn.
-        ModifierKey.allCases.flatMap(\.keyCodes).contains(keyCode)
-            || [0x38, 0x3C, 0x39, 0x3F].contains(keyCode)
+        let fires = released.map { pressed >= $0 && pressed - $0 <= interval } ?? false
+        released = fires ? nil : time
+        return fires ? .fired : .none
     }
 }
 

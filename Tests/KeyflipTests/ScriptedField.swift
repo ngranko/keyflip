@@ -3,36 +3,56 @@ import Foundation
 import LayoutConversion
 @testable import Keyflip
 
-/// The second adapter behind `FieldReader`: readings handed out in order, so
-/// an app's behaviour can be replayed without the app. Carries no field
-/// handle, so a write reaching one declines instead of guessing.
-final class ScriptedField: FieldReader {
-    private var reads: [FieldRead]
-    var focusedHandle: FieldHandle?
-
-    init(showing readings: [FieldReading]) {
-        reads = readings.map { .field(snapshot($0)) }
-        focusedHandle = readings.first.map { snapshot($0).handle }
+final class ScriptedField: FieldReader, FieldWriter {
+    struct Output: Equatable {
+        let deleting: Int
+        let text: String
     }
 
-    /// A field that answers the same way however often it is asked, for the
-    /// paths that re-read while polling.
-    init(always reading: FieldReading) {
-        repeating = .field(snapshot(reading))
-        focusedHandle = snapshot(reading).handle
-        reads = []
-    }
+    var state: FieldRead
+    var onFocus: (() -> Void)?
+    var onSelect: (() -> Void)?
+    var onType: (() -> Void)?
+    var acceptsSelection = true
+    var caret: FieldAccess.CaretRestore = .collapsed
+    var write: FieldAccess.WriteAttempt = .refused
+    private(set) var posted: [Output] = []
+    private(set) var replacements: [String] = []
 
-    var repeating: FieldRead?
+    init(_ snapshot: FieldSnapshot) { state = .field(snapshot) }
+    func read() -> FieldRead { state }
 
     func isFocused(_ snapshot: FieldSnapshot) -> Bool {
-        focusedHandle?.matches(snapshot.handle) == true
+        onFocus?()
+        guard case .field(let current) = state else { return false }
+        return current.handle.matches(snapshot.handle)
     }
 
-    func read() -> FieldRead {
-        if let repeating { return repeating }
-        return reads.isEmpty ? .noFocus : reads.removeFirst()
+    func replace(_ snapshot: FieldSnapshot, range: NSRange, with text: String) -> FieldAccess.WriteAttempt {
+        replacements.append(text)
+        return write
     }
+
+    func verify(_ snapshot: FieldSnapshot, range: NSRange, wrote text: String, over original: String) -> FieldAccess.WriteCheck {
+        .unreadable
+    }
+
+    func select(_ snapshot: FieldSnapshot, range: NSRange, expecting text: String) -> Bool {
+        onSelect?()
+        return acceptsSelection
+    }
+
+    func restoreCaret(_ snapshot: FieldSnapshot, expecting text: String) -> FieldAccess.CaretRestore { caret }
+
+    func typeKeys(deleting count: Int, with text: String) -> Bool {
+        posted.append(Output(deleting: count, text: text))
+        onType?()
+        return true
+    }
+}
+
+struct ImmediateWait: Wait {
+    func after(_ delay: TimeInterval, then work: @escaping () -> Void) { work() }
 }
 
 func reading(
@@ -52,9 +72,6 @@ func reading(
     )
 }
 
-func snapshot(_ reading: FieldReading) -> FieldSnapshot {
-    FieldSnapshot(
-        handle: .ax(AXUIElementCreateApplication(Int32(truncatingIfNeeded: reading.app.hashValue))),
-        reading: reading
-    )
+func snapshot(_ reading: FieldReading, id: pid_t = 123) -> FieldSnapshot {
+    FieldSnapshot(handle: .ax(AXUIElementCreateApplication(id)), reading: reading)
 }

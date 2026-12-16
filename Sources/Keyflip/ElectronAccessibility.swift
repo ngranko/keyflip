@@ -17,24 +17,15 @@ enum ElectronAccessibility {
     static func enableIfNeeded(in app: AXUIElement) {
         // Chromium also activates native AX support when assistive clients read
         // the application role. Focus and title queries alone do not do this.
-        guard AXBudget.prepare(app) else { return }
-        var role: CFTypeRef?
-        _ = AXUIElementCopyAttributeValue(app, kAXRoleAttribute as CFString, &role)
+        _ = app.read(kAXRoleAttribute)
         var pid: pid_t = 0
-        guard AXUIElementGetPid(app, &pid) == .success, remainingDelay(for: pid) == 0 else { return }
-        let attribute = "AXManualAccessibility" as CFString
-        guard AXBudget.prepare(app) else { return }
-        var value: CFTypeRef?
-        let read = AXUIElementCopyAttributeValue(app, attribute, &value)
-        // Only opt in when the app exposes Electron's switch and has it disabled.
-        guard read == .success, let value,
-              CFGetTypeID(value) == CFBooleanGetTypeID(),
-              !CFBooleanGetValue((value as! CFBoolean)),
-              AXBudget.prepare(app) else { return }
+        guard AXUIElementGetPid(app, &pid) == .success, remainingDelay(for: pid) == 0,
+              let value = app.read("AXManualAccessibility"), CFGetTypeID(value) == CFBooleanGetTypeID(),
+              !CFBooleanGetValue((value as! CFBoolean)) else { return }
         activation.withLock { [pid] in $0.begin(for: pid, now: ProcessInfo.processInfo.systemUptime) }
-        let result = AXUIElementSetAttributeValue(app, attribute, kCFBooleanTrue)
-        if result != .success { activation.withLock { [pid] in $0.cancel(for: pid) } }
-        DebugLog.event("ax enable manual accessibility \(axName(result))")
+        let enabled = app.set("AXManualAccessibility", kCFBooleanTrue)
+        if !enabled { activation.withLock { [pid] in $0.cancel(for: pid) } }
+        DebugLog.event("ax enable manual accessibility \(enabled)")
     }
 }
 

@@ -1,4 +1,5 @@
 import Carbon
+import Combine
 import Foundation
 
 public struct InputSourceInfo: Equatable, Sendable, Identifiable {
@@ -15,117 +16,63 @@ public struct InputSourceInfo: Equatable, Sendable, Identifiable {
 
 public enum InputSources {
     public static func enabledKeyboardLayouts() -> [InputSourceInfo] {
-        list(includeAllInstalled: false)
+        let filter: [CFString: Any] = [
+            kTISPropertyInputSourceType: kTISTypeKeyboardLayout as Any,
+            kTISPropertyInputSourceIsSelectCapable: kCFBooleanTrue!,
+        ]
+        return list(filter).compactMap(readLayout)
     }
 
-    /// Falls back to the installed-but-disabled list: a slot can point at a
-    /// source the user has since turned off.
     public static func layout(id: String) -> InputSourceInfo? {
-        lookup(id: id, includeAllInstalled: false) ?? lookup(id: id, includeAllInstalled: true)
+        findSource(id).flatMap(readLayout)
     }
 
     public static func currentID() -> String? {
-        guard let unmanaged = TISCopyCurrentKeyboardInputSource() else { return nil }
-        let src = unmanaged.takeRetainedValue()
-        return stringProperty(src, kTISPropertyInputSourceID)
+        TISCopyCurrentKeyboardInputSource()?.takeRetainedValue().readID()
     }
 
     public static func currentLayoutID() -> String? {
-        guard let unmanaged = TISCopyCurrentKeyboardLayoutInputSource() else { return nil }
-        let src = unmanaged.takeRetainedValue()
-        return stringProperty(src, kTISPropertyInputSourceID)
+        TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue().readID()
     }
 
     @discardableResult
     public static func select(_ id: String) -> Bool {
-        if select(id, includeAllInstalled: false) { return true }
-        return select(id, includeAllInstalled: true)
-    }
-
-    private static func select(_ id: String, includeAllInstalled: Bool) -> Bool {
-        guard let src = sources(id: id, includeAllInstalled: includeAllInstalled).first else {
-            return false
-        }
-        return TISSelectInputSource(src) == noErr
+        guard let source = findSource(id) else { return false }
+        return TISSelectInputSource(source) == noErr
     }
 
     public static func map(for info: InputSourceInfo) -> LayoutMap? {
         LayoutMapBuilder.build(id: info.id, name: info.name, layoutData: info.layoutData)
     }
 
-    /// Watch for the user enabling or removing keyboard layouts. Keep the
-    /// returned token alive; releasing it unregisters.
     public static func observeEnabledChanges(_ handler: @escaping @Sendable () -> Void) -> AnyObject {
-        let observer = ObserverBox(handler: handler)
-        CFNotificationCenterAddObserver(
-            CFNotificationCenterGetDistributedCenter(),
-            Unmanaged.passUnretained(observer).toOpaque(),
-            { _, observer, _, _, _ in
-                guard let observer else { return }
-                Unmanaged<ObserverBox>.fromOpaque(observer).takeUnretainedValue().handler()
-            },
-            kTISNotifyEnabledKeyboardInputSourcesChanged,
-            nil,
-            .deliverImmediately
-        )
-        return observer
+        let name = Notification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String)
+        return DistributedNotificationCenter.default().publisher(for: name).sink { _ in handler() }
     }
 
-    private static func lookup(id: String, includeAllInstalled: Bool) -> InputSourceInfo? {
-        sources(id: id, includeAllInstalled: includeAllInstalled).compactMap(info(from:)).first
+    private static func findSource(_ id: String) -> TISInputSource? {
+        let filter = [kTISPropertyInputSourceID: id] as [CFString: Any]
+        // A saved slot may have been disabled since the last launch.
+        return list(filter).first ?? list(filter, installed: true).first
     }
 
-    private static func sources(id: String, includeAllInstalled: Bool) -> [TISInputSource] {
-        guard let unmanaged = TISCreateInputSourceList(
-            [kTISPropertyInputSourceID: id] as CFDictionary,
-            includeAllInstalled
-        ) else { return [] }
-        return unmanaged.takeRetainedValue() as! [TISInputSource]
+    private static func list(_ filter: [CFString: Any], installed: Bool = false) -> [TISInputSource] {
+        guard let sources = TISCreateInputSourceList(filter as CFDictionary, installed) else { return [] }
+        return sources.takeRetainedValue() as! [TISInputSource]
     }
 
-    private static func list(includeAllInstalled: Bool) -> [InputSourceInfo] {
-        let filter: [CFString: Any] = [
-            kTISPropertyInputSourceType: kTISTypeKeyboardLayout as Any,
-            kTISPropertyInputSourceIsSelectCapable: kCFBooleanTrue!,
-        ]
-        guard let unmanaged = TISCreateInputSourceList(filter as CFDictionary, includeAllInstalled) else {
-            return []
-        }
-        let list = unmanaged.takeRetainedValue() as! [TISInputSource]
-        return list.compactMap(info(from:))
-    }
-
-    private static func info(from src: TISInputSource) -> InputSourceInfo? {
-        guard let id = stringProperty(src, kTISPropertyInputSourceID) else { return nil }
-        let name = stringProperty(src, kTISPropertyLocalizedName) ?? id
-        guard let data = dataProperty(src, kTISPropertyUnicodeKeyLayoutData), !data.isEmpty else {
-            return nil
-        }
-        return InputSourceInfo(id: id, name: name, layoutData: data)
-    }
-
-    private static func stringProperty(_ src: TISInputSource, _ key: CFString) -> String? {
-        guard let raw = TISGetInputSourceProperty(src, key) else { return nil }
-        return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
-    }
-
-    private static func dataProperty(_ src: TISInputSource, _ key: CFString) -> Data? {
-        guard let raw = TISGetInputSourceProperty(src, key) else { return nil }
-        let cf = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue()
-        return cf as Data
+    private static func readLayout(_ source: TISInputSource) -> InputSourceInfo? {
+        guard let id = source.readID(), let data = source.read(kTISPropertyUnicodeKeyLayoutData) as? Data,
+              !data.isEmpty else { return nil }
+        return InputSourceInfo(id: id, name: source.read(kTISPropertyLocalizedName) as? String ?? id, layoutData: data)
     }
 }
 
-private final class ObserverBox: @unchecked Sendable {
-    let handler: @Sendable () -> Void
-    init(handler: @escaping @Sendable () -> Void) {
-        self.handler = handler
-    }
+private extension TISInputSource {
+    func readID() -> String? { read(kTISPropertyInputSourceID) as? String }
 
-    deinit {
-        CFNotificationCenterRemoveEveryObserver(
-            CFNotificationCenterGetDistributedCenter(),
-            Unmanaged.passUnretained(self).toOpaque()
-        )
+    func read(_ key: CFString) -> AnyObject? {
+        guard let raw = TISGetInputSourceProperty(self, key) else { return nil }
+        return Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()
     }
 }

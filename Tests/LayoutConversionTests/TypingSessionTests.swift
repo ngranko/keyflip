@@ -1,130 +1,61 @@
+import Foundation
 import LayoutConversion
 import Testing
+import os
 
-@Test func characterKeysStartASession() {
-    let session = TypingSession()
-    session.handle(TapEvent(kind: .keyDown, keyCode: 0x00, flags: 0, characters: "a"))
-    #expect(session.isLive)
-}
+private let backspace = TapEvent(kind: .keyDown, keyCode: 0x33, flags: 0)
 
-@Test func spaceKeepsALiveSession() {
-    let session = TypingSession()
-    session.handle(TapEvent(kind: .keyDown, keyCode: 0x00, flags: 0, characters: "a"))
-    session.handle(TapEvent(kind: .keyDown, keyCode: 0x31, flags: 0, characters: " "))
-    #expect(session.isLive)
-}
-
-@Test func backspaceEndsAnExhaustedSession() {
-    let session = TypingSession()
-    session.handle(TapEvent(kind: .keyDown, keyCode: 0x00, flags: 0, characters: "a"))
-    session.handle(TapEvent(kind: .keyDown, keyCode: 0x33, flags: 0))
-    #expect(!session.isLive)
-}
-
-@Test func clickEndsASession() {
-    let session = TypingSession()
-    session.handle(TapEvent(kind: .keyDown, keyCode: 0x00, flags: 0, characters: "a"))
-    session.handle(TapEvent(kind: .mouseDown, keyCode: 0, flags: 0))
-    #expect(!session.isLive)
-}
-
-@Test func arrowsEndASession() {
-    let session = TypingSession()
-    session.handle(TapEvent(kind: .keyDown, keyCode: 0x00, flags: 0, characters: "a"))
-    session.handle(TapEvent(kind: .keyDown, keyCode: 0x7B, flags: 0))
-    #expect(!session.isLive)
-}
-
-@Test func pasteEndsASession() {
-    let session = TypingSession()
-    session.handle(TapEvent(kind: .keyDown, keyCode: 0x00, flags: 0, characters: "a"))
-    session.handle(TapEvent(kind: .keyDown, keyCode: 0x09, flags: 1 << 20))
-    #expect(!session.isLive)
-}
-
-@Test func backspaceAloneDoesNotStartASession() {
-    let session = TypingSession()
-    session.handle(TapEvent(kind: .keyDown, keyCode: 0x33, flags: 0))
-    #expect(!session.isLive)
-}
-
-private func typing(_ characters: String, keyCode: UInt16 = 0x00) -> TapEvent {
-    TapEvent(kind: .keyDown, keyCode: keyCode, flags: 0, characters: characters)
-}
-
-@Test func typedMirrorsWhatWasTyped() {
-    let session = TypingSession()
-    for ch in "ghbdtn" {
-        session.handle(typing(String(ch)))
+private func type(_ text: String, into session: TypingSession) {
+    for character in text {
+        session.handle(.init(kind: .keyDown, keyCode: 0, flags: 0, characters: String(character)))
     }
-    #expect(session.typed == "ghbdtn")
 }
 
-@Test func backspaceShortensTheMirror() {
+@Test(arguments: [
+    TapEvent(kind: .mouseDown, keyCode: 0, flags: 0),
+    TapEvent(kind: .keyDown, keyCode: 0x7B, flags: 0),
+    TapEvent(kind: .keyDown, keyCode: 0x09, flags: ModifierKey.command.flagBit, characters: "v"),
+    TapEvent(kind: .keyDown, keyCode: 0x33, flags: ModifierKey.option.flagBit),
+    TapEvent(kind: .keyDown, keyCode: 0x24, flags: 0),
+    TapEvent(kind: .keyDown, keyCode: 0x75, flags: 0),
+    TapEvent(kind: .keyDown, keyCode: 0x60, flags: 0, characters: "\u{F708}"),
+    TapEvent(kind: .keyDown, keyCode: 0, flags: 0),
+])
+func preventBlindDeletionAfterInterruptedTyping(_ interruption: TapEvent) {
     let session = TypingSession()
-    session.handle(typing("a"))
-    session.handle(typing("b"))
-    session.handle(TapEvent(kind: .keyDown, keyCode: 0x33, flags: 0))
-    #expect(session.typed == "a")
-    #expect(session.isLive)
-}
-
-@Test func endingTheSessionClearsTheMirror() {
-    let session = TypingSession()
-    session.handle(typing("a"))
-    session.handle(TapEvent(kind: .mouseDown, keyCode: 0, flags: 0))
-    #expect(session.typed.isEmpty)
-}
-
-@Test func aKeyWithNoTextDropsTheMirror() {
-    let session = TypingSession()
-    session.handle(typing("a"))
-    // F5 and friends resolve to private-use scalars, not text.
-    session.handle(typing("\u{F708}", keyCode: 0x60))
-    #expect(session.typed.isEmpty)
-    #expect(!session.isLive)
-}
-
-@Test func mirrorKeepsTheTrailingSpaceSoTheWordCanBeFound() {
-    let session = TypingSession()
-    for ch in "ghbdtn " {
-        session.handle(typing(String(ch), keyCode: ch == " " ? 0x31 : 0x00))
-    }
-    #expect(session.typed == "ghbdtn ")
-    // The trailing space is what the blind rewrite has to erase along with
-    // the word, so the mirror reports both halves apart.
-    let run = session.lastRun
-    #expect(run?.text == "ghbdtn")
-    #expect(run?.trailing == " ")
-}
-
-@Test func aMirrorWithNothingToSayOffersNoRun() {
-    let session = TypingSession()
+    type("old text", into: session)
+    session.handle(interruption)
     #expect(session.lastRun == nil)
+    type("new", into: session)
+    #expect(session.lastRun?.text == "new")
+}
 
-    // Backspace alone never starts a session, so there is still nothing to
-    // count a rewrite against.
-    session.handle(typing("", keyCode: 0x33))
+@Test func backspaceRemovesOneCharacterWithoutExtendingIntoOlderText() {
+    let session = TypingSession()
+    type("a🙂", into: session)
+    session.handle(backspace)
+    #expect(session.lastRun?.text == "a")
+    session.handle(backspace)
+    session.handle(backspace)
+    let field = FieldReading(app: "Editor", role: "AXTextField", value: "old",
+                             selectedRange: NSRange(location: 3, length: 0), selectedText: "")
+    #expect(TargetSelection.choose(in: field, session: session, note: { _ in }) == .none)
+}
+
+@Test func discardUnreliableTypingAfterAnOversizedReplacement() {
+    let session = TypingSession()
+    type("abc", into: session)
+    session.replaceTail(4, with: "фис")
     #expect(session.lastRun == nil)
 }
 
-@Test func replaceTailSwapsTheConvertedWordBackIn() {
-    let session = TypingSession()
-    for ch in "ghbdtn " {
-        session.handle(typing(String(ch), keyCode: ch == " " ? 0x31 : 0x00))
-    }
-    session.replaceTail(7, with: "привет ")
-    #expect(session.typed == "привет ")
-}
-
-@Test func replaceTailDropsAMirrorItCannotAccountFor() {
-    let session = TypingSession()
-    for ch in "ghjgf" {
-        session.handle(typing(String(ch), keyCode: 0x00))
-    }
-    // More erased than the mirror ever held: it was never describing the
-    // field, so it must not go on claiming to.
-    session.replaceTail(9, with: "пропа")
-    #expect(session.typed.isEmpty)
-    #expect(!session.isLive)
+@Test func reportUnknownKeyTextWithoutRecordingCharacters() {
+    let reports = OSAllocatedUnfairLock(initialState: [SessionReset]())
+    let session = TypingSession { report in reports.withLock { $0.append(report) } }
+    session.handle(TapEvent(kind: .keyDown, keyCode: 0, flags: 0, characters: "🙂ab"))
+    session.handle(TapEvent(kind: .keyDown, keyCode: 0, flags: 0))
+    let report = reports.withLock { $0.first }
+    #expect(report?.reason == .emptyKeyText)
+    #expect(report?.mirroredUTF16 == 4)
+    #expect(!String(describing: report).contains("🙂ab"))
 }

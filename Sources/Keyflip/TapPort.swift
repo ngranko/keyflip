@@ -4,7 +4,6 @@ import Foundation
 final class TapPort: @unchecked Sendable {
     private final class CallbackContext: @unchecked Sendable {
         weak var owner: TapPort?
-        let generation = UUID()
         init(owner: TapPort) { self.owner = owner }
     }
 
@@ -26,13 +25,13 @@ final class TapPort: @unchecked Sendable {
         self.answer = answer
     }
 
-    var isActive: Bool { locked { port != nil } }
-    var isRetired: Bool { locked { retired } }
-    var mode: CGEventTapOptions? { locked { options } }
+    var isActive: Bool { lock.withLock { port != nil } }
+    var isRetired: Bool { lock.withLock { retired } }
+    var mode: CGEventTapOptions? { lock.withLock { options } }
 
     @discardableResult
     func start(_ options: CGEventTapOptions) -> Bool {
-        locked {
+        lock.withLock {
             if port != nil { return true }
             guard !retired else { return false }
             return create(options)
@@ -41,7 +40,7 @@ final class TapPort: @unchecked Sendable {
 
     @discardableResult
     func replace(with options: CGEventTapOptions) -> Bool {
-        locked {
+        lock.withLock {
             guard port != nil else { return false }
             if self.options == options { return true }
             stop()
@@ -57,7 +56,7 @@ final class TapPort: @unchecked Sendable {
                 guard let info else { return Unmanaged.passUnretained(event) }
                 let context = Unmanaged<CallbackContext>.fromOpaque(info).takeUnretainedValue()
                 guard let owner = context.owner else { return Unmanaged.passUnretained(event) }
-                return owner.receive(type, event, generation: context.generation)
+                return owner.receive(type, event, from: context)
             }, userInfo: Unmanaged.passUnretained(context).toOpaque()
         ) else { return false }
         port = created
@@ -68,19 +67,19 @@ final class TapPort: @unchecked Sendable {
         return true
     }
 
-    private func receive(_ type: CGEventType, _ event: CGEvent, generation: UUID) -> Unmanaged<CGEvent>? {
+    private func receive(_ type: CGEventType, _ event: CGEvent, from sender: CallbackContext) -> Unmanaged<CGEvent>? {
         // Teardown must never make an event wait. A retired callback may only pass through.
         guard lock.try() else {
             observationGap()
             return Unmanaged.passUnretained(event)
         }
         defer { lock.unlock() }
-        guard context?.generation == generation else { return Unmanaged.passUnretained(event) }
+        guard context === sender else { return Unmanaged.passUnretained(event) }
         return answer(type, event)
     }
 
     func stop() {
-        locked {
+        lock.withLock {
             if let port {
                 CGEvent.tapEnable(tap: port, enable: false)
                 CFMachPortInvalidate(port)
@@ -95,10 +94,10 @@ final class TapPort: @unchecked Sendable {
         }
     }
 
-    func rearm() { locked { retired = false; health.forget() } }
+    func rearm() { lock.withLock { retired = false; health.forget() } }
 
     func recoverFromDisable(_ type: CGEventType) {
-        locked {
+        lock.withLock {
             if type == .tapDisabledByTimeout {
                 giveUp("tap timed out")
             } else if let port {
@@ -108,7 +107,7 @@ final class TapPort: @unchecked Sendable {
     }
 
     func giveUp(_ reason: String) {
-        locked {
+        lock.withLock {
             guard port != nil else { return }
             retired = !health.survivesTimeout(at: ProcessInfo.processInfo.systemUptime,
                                               mayDeleteEvents: options == .defaultTap)
@@ -121,8 +120,8 @@ final class TapPort: @unchecked Sendable {
         nonisolated(unsafe) let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
         let thread = Thread { [weak self, context] in
             let loop = CFRunLoopGetCurrent()
-            self?.locked {
-                if self?.context?.generation == context.generation { self?.loop = loop }
+            self?.lock.withLock {
+                if self?.context === context { self?.loop = loop }
             }
             CFRunLoopAddSource(loop, source, .commonModes)
             while !Thread.current.isCancelled { CFRunLoopRunInMode(.defaultMode, 60, false) }
@@ -134,11 +133,5 @@ final class TapPort: @unchecked Sendable {
         thread.qualityOfService = .userInteractive
         self.thread = thread
         thread.start()
-    }
-
-    private func locked<T>(_ body: () -> T) -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return body()
     }
 }

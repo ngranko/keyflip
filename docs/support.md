@@ -34,3 +34,18 @@ For each release, check:
 
 These are manual smoke tests of operating-system and editor integration, in
 addition to the automated tests.
+
+## Checking misfires
+
+Run `swift test --filter MisfireTests` to replay the same 13 cases on two builds.
+The cases cover valid taps and long holds, inconsistent caret and selection
+reports, smart quotes, delayed writes, typing during a rewrite, and clipboard
+changes. Each case checks an observable outcome. They deliberately stress known
+failure modes, so their failure rate cannot estimate everyday reliability.
+
+For a real-world comparison, repeat the same typing and selection tasks in the
+same editors on both builds. Count missing, duplicated, misplaced, or incorrectly
+followed conversions once per intended trigger. Track unexpected conversions
+separately per hour of ordinary typing. Check the visible text and input source
+in terminals and Zed, where a logged `posted` outcome only confirms event delivery
+to the system. Keep counts and editor versions without recording typed text.

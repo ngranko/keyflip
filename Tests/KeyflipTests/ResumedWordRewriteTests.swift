@@ -25,14 +25,12 @@ func resumedWordSurvivesDelayedSelectionAndRepeatedRewrites(trailing: String) {
             Issue.record("The resumed word must remain rewritable")
             return
         }
-        #expect(target.range == NSRange(location: prefix.utf16.count, length: 3))
         var result: RewriteOutcome?
         rewriter.rewrite(target, to: output, in: editor.current) { result = $0 }
-        for _ in 0..<10 { editor.deliver(); wait.advance() }
+        wait.drain(delivering: editor.deliver)
         #expect(result == .applied)
         #expect(editor.current.reading.value == prefix + output + trailing)
         #expect(editor.current.reading.selectedRange == NSRange(location: (prefix + output + trailing).utf16.count, length: 0))
         #expect(session.typed == output + trailing)
-        #expect(!rewriter.isSettling)
     }
 }

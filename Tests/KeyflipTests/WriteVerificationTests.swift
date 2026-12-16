@@ -2,27 +2,40 @@ import Foundation
 import Testing
 @testable import Keyflip
 
-@Test func confirmZenAddressBarRewriteWithSelectedAutocomplete() {
-    let result = WriteVerification.classify(
-        value: "test.example/path", selection: NSRange(location: 4, length: 13),
-        before: "еуые", range: NSRange(location: 0, length: 4), wrote: "test", over: "еуые"
-    )
-    #expect(result == .completed)
+@MainActor
+@Test(arguments: [true, false])
+func acceptBrowserAutocompleteOnlyWhenTheSuffixIsSelected(selected: Bool) {
+    let scenario = EditorScenario("еуые")
+    scenario.rewrite("еуые", to: "test")
+    scenario.editor.deliver()
+    let field = reading(value: "test.example", caret: selected ? 4 : 12, selectionLength: selected ? 8 : 0,
+                        selectedText: selected ? ".example" : "")
+    scenario.editor.current.reading = field
+    scenario.settle()
+    #expect(scenario.results == [selected ? .applied : .failed])
+    #expect(scenario.editor.current.reading.selectedRange == field.selectedRange)
+    #expect(scenario.editor.current.reading.value == field.value)
 }
 
-@Test func rejectExtraAddressBarTextWithoutSelectedAutocomplete() {
-    let value = "test.example/path"
-    let result = WriteVerification.classify(
-        value: value, selection: NSRange(location: 17, length: 0),
-        before: "еуые", range: NSRange(location: 0, length: 4), wrote: "test", over: "еуые"
-    )
-    #expect(result == .mangled(value))
+@MainActor
+@Test(arguments: ["", "hi "])
+func recoverWhenTheEditorOnlyErasesTheTarget(prefix: String) {
+    let scenario = EditorScenario(prefix + "еуые ")
+    scenario.rewrite("еуые", to: "test")
+    scenario.editor.deliver()
+    scenario.editor.current.reading = reading(value: prefix, caret: prefix.utf16.count)
+    scenario.settle()
+    #expect(scenario.results == [.applied])
+    #expect(scenario.editor.current.reading.value == prefix + "test ")
 }
 
-@Test func rejectInsertedConversionThatLeavesTheOriginal() {
-    let result = WriteVerification.classify(
-        value: "testеуые", selection: NSRange(location: 4, length: 0),
-        before: "еуые", range: NSRange(location: 0, length: 4), wrote: "test", over: "еуые"
-    )
-    #expect(result == .mangled("testеуые"))
+@MainActor
+@Test func recoverAnIgnoredWriteWithoutDuplicatingText() {
+    let scenario = EditorScenario("ghbdtn")
+    scenario.rewrite("ghbdtn", to: "привет")
+    scenario.editor.deliver()
+    scenario.editor.current.reading = reading(value: "ghbdtn", caret: 6)
+    scenario.settle()
+    #expect(scenario.results == [.applied])
+    #expect(scenario.editor.current.reading.value == "привет")
 }

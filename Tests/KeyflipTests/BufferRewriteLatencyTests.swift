@@ -1,31 +1,35 @@
 import Foundation
-import LayoutConversion
 import Testing
 @testable import Keyflip
 
 @MainActor
 @Test(arguments: ["", "  "])
-func knownRefusingEditorRewritesBufferBeforeAnyWait(trailing: String) {
+func bypassSlowSelectionOnlyForTheRecentlyRefusingField(trailing: String) {
+    var time: TimeInterval = 0
+    let refusals = WriteRefusals(lifetime: 10, now: { time })
     let prefix = "Earlier message при"
-    let editor = EditorModel(prefix + "dtn" + trailing)
+    let scenario = EditorScenario(prefix + "d🙂tn" + trailing, typed: "d🙂tn" + trailing, refusals: refusals)
+    let editor = scenario.editor
     editor.acceptsAX = false
-    let session = TypingSession()
-    session.handle(TapEvent(kind: .keyDown, keyCode: 0, flags: 0, characters: "dtn" + trailing))
-    let refusals = WriteRefusals()
-    refusals.noteFailure(editor.current)
-    refusals.noteFailure(editor.current)
-    let wait = ManualWait()
-    let rewriter = FieldRewriter(session: session,
-                                 reader: editor, writer: editor, wait: wait, refusals: refusals)
-    var outcome: RewriteOutcome?
-    rewriter.rewrite(Target(text: "dtn", range: NSRange(location: prefix.utf16.count, length: 3)),
-                     to: "вет", in: editor.current) { outcome = $0 }
-    #expect(editor.keyWrites == 1)
-    #expect(editor.caretMoves == 1)
-    #expect(outcome == nil)
-    editor.deliver()
-    #expect(editor.current.reading.value == prefix + "вет" + trailing)
-    wait.advance()
-    #expect(outcome == .applied)
-    #expect(session.typed == "вет" + trailing)
+    editor.delaysSelection = true
+
+    func convert(_ word: String, to output: String, immediate: Bool) {
+        scenario.results.removeAll()
+        scenario.rewrite(word, to: output)
+        editor.deliver()
+        #expect(editor.current.reading.value == prefix + (immediate ? output : word) + trailing)
+        scenario.settle()
+        #expect(scenario.results == [.applied])
+        #expect(editor.current.reading.value == prefix + output + trailing)
+        #expect(scenario.session.typed == output + trailing)
+    }
+
+    convert("d🙂tn", to: "в🙂ет", immediate: false)
+    convert("в🙂ет", to: "d🙂tn", immediate: false)
+    convert("d🙂tn", to: "в🙂ет", immediate: true)
+    editor.current = snapshot(editor.current.reading, id: 456)
+    convert("в🙂ет", to: "d🙂tn", immediate: false)
+    time = 11
+    editor.current = snapshot(editor.current.reading)
+    convert("d🙂tn", to: "в🙂ет", immediate: false)
 }

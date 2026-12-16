@@ -11,6 +11,7 @@ final class SetupController: NSWindowController, NSWindowDelegate {
     private let layoutB = NSPopUpButton()
     private let trigger = NSButton()
     private let done = NSButton()
+    private let sample = NSTextField(string: "")
     private let access = NSButton()
     private var timer: Timer?
     private var listedIDs: [String] = []
@@ -48,7 +49,7 @@ final class SetupController: NSWindowController, NSWindowDelegate {
         timer?.invalidate()
         timer = nil
         // The practice text is never persisted.
-        (window?.contentView?.viewWithTag(100) as? NSTextField)?.stringValue = ""
+        sample.stringValue = ""
     }
 
     private func buildContent(in window: NSWindow) {
@@ -58,8 +59,6 @@ final class SetupController: NSWindowController, NSWindowDelegate {
             "Keyflip uses Accessibility to read the focused field and replace text when you trigger a conversion. " +
             "It keeps a short typing buffer in memory. Your text is not saved to logs or sent over the network.")
         configureButtons()
-        let sample = NSTextField(string: "")
-        sample.tag = 100
         sample.placeholderString = "Type a word in the wrong layout here"
         sample.setAccessibilityLabel("Practice conversion")
         let help = NSTextField(wrappingLabelWithString:
@@ -72,12 +71,13 @@ final class SetupController: NSWindowController, NSWindowDelegate {
         stack.alignment = .leading
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
-        window.contentView?.addSubview(stack)
+        guard let content = window.contentView else { return }
+        content.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: window.contentView!.trailingAnchor, constant: -24),
-            stack.topAnchor.constraint(equalTo: window.contentView!.topAnchor, constant: 24),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: window.contentView!.bottomAnchor, constant: -24),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 24),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -24),
         ])
         for view in [privacy, status, layoutA, layoutB, sample, help] {
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -91,7 +91,6 @@ final class SetupController: NSWindowController, NSWindowDelegate {
         done.title = "Done"
         done.action = #selector(finishSetup)
         for (index, popup) in [layoutA, layoutB].enumerated() {
-            popup.tag = index
             popup.target = self
             popup.action = #selector(chooseLayout(_:))
             popup.setAccessibilityLabel(index == 0 ? "Layout A" : "Layout B")
@@ -148,7 +147,7 @@ final class SetupController: NSWindowController, NSWindowDelegate {
 
     @objc private func chooseLayout(_ sender: NSPopUpButton) {
         guard let id = sender.selectedItem?.representedObject as? String else { return }
-        if sender.tag == 0 { pair.chooseSlotA(id) } else { pair.chooseSlotB(id) }
+        if sender === layoutA { pair.chooseSlotA(id) } else { pair.chooseSlotB(id) }
         refresh()
     }
 

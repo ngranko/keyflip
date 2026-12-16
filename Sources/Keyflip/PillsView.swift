@@ -1,95 +1,56 @@
 import AppKit
 
-/// The two settings that are not the pair: what fires a conversion, and
-/// whether Keyflip is there to fire it after a restart.
 final class PillsView: MenuControlsView {
-    private let login: PillButton
-    private let trigger: PillButton
+    let login: PillButton
+    let trigger: PillButton
 
-    init(
-        triggerGlyph: String,
-        launchOn: Bool,
-        onSetTrigger: @escaping () -> Void,
-        onToggleLogin: @escaping () -> Void
-    ) {
-        login = PillButton(
-            title: launchOn ? "On" : "Off",
-            subtitle: "Launch at login",
-            action: onToggleLogin
-        )
-        trigger = PillButton(
-            title: triggerGlyph,
-            subtitle: "Set trigger…",
-            action: onSetTrigger
-        )
+    init(triggerGlyph: String, onSetTrigger: @escaping () -> Void, onToggleLogin: @escaping () -> Void) {
+        login = PillButton(title: "", subtitle: "Launch at login", action: onToggleLogin)
+        trigger = PillButton(title: triggerGlyph, subtitle: "Set trigger…", action: onSetTrigger)
         super.init(frame: NSRect(x: 0, y: 0, width: 300, height: 48))
-        registerControls([trigger, login])
         autoresizingMask = [.width]
-        let row = NSStackView(views: [trigger, login])
-        row.orientation = .horizontal
-        row.distribution = .fillEqually
-        row.spacing = 8
-        row.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(row)
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 48),
-            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            row.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
-        ])
+        addSubview(trigger)
+        addSubview(login)
+        registerControls([trigger, login])
+        refreshLogin()
     }
 
     required init?(coder: NSCoder) { nil }
 
-    func setLaunchOn(_ on: Bool, needsApproval: Bool = false) {
-        login.setTitle(needsApproval ? "Approval needed…" : (on ? "On" : "Off"))
+    override func layout() {
+        super.layout()
+        let width = (bounds.width - 24) / 2
+        trigger.frame = NSRect(x: 8, y: 4, width: width, height: 40)
+        login.frame = trigger.frame.offsetBy(dx: width + 8, dy: 0)
     }
 
-    func setTriggerGlyph(_ glyph: String) {
-        trigger.setTitle(glyph)
+    func refreshLogin() {
+        login.setTitle(LaunchAtLogin.needsApproval ? "Approval needed…" : (LaunchAtLogin.isEnabled ? "On" : "Off"))
     }
 }
 
 final class PillButton: HoverView {
-    private let titleField: NSTextField
+    private lazy var titleField = addLabel("", font: .systemFont(ofSize: 12, weight: .semibold),
+                                           frame: NSRect(x: 10, y: 18, width: 120, height: 15))
 
     init(title: String, subtitle: String, action: @escaping () -> Void) {
-        let titleField = NSTextField(labelWithString: title)
-        titleField.font = .systemFont(ofSize: 12, weight: .semibold)
-        titleField.translatesAutoresizingMaskIntoConstraints = false
-        self.titleField = titleField
         super.init(frame: NSRect(x: 0, y: 0, width: 140, height: 40), action: action)
         setAccessibilityLabel(subtitle)
-        setAccessibilityValue(title)
-        translatesAutoresizingMaskIntoConstraints = false
-        layer?.cornerRadius = 7
-        layer?.borderWidth = 1
-        refreshLayerColors()
-        let sub = NSTextField(labelWithString: subtitle)
-        sub.font = .systemFont(ofSize: 11)
-        sub.textColor = .secondaryLabelColor
-        sub.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(titleField)
-        addSubview(sub)
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 40),
-            titleField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            titleField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            titleField.topAnchor.constraint(equalTo: topAnchor, constant: 7),
-            sub.leadingAnchor.constraint(equalTo: titleField.leadingAnchor),
-            sub.trailingAnchor.constraint(equalTo: titleField.trailingAnchor),
-            sub.topAnchor.constraint(equalTo: titleField.bottomAnchor, constant: 1),
-        ])
+        setTitle(title)
+        let label = addLabel(subtitle, font: .systemFont(ofSize: 11), frame: NSRect(x: 10, y: 4, width: 120, height: 14))
+        label.textColor = .secondaryLabelColor
     }
 
     required init?(coder: NSCoder) { nil }
 
-    override func applyLayerColors() {
-        layer?.borderColor = NSColor.separatorColor.cgColor
-        layer?.backgroundColor = hovering
-            ? NSColor.controlAccentColor.withAlphaComponent(0.12).cgColor
-            : NSColor.menuSurface.cgColor
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
+        let color = hovering ? NSColor.controlAccentColor.withAlphaComponent(0.12) : NSColor.labelColor.withAlphaComponent(0.05)
+        color.setFill()
+        path.fill()
+        NSColor.separatorColor.setStroke()
+        path.stroke()
+        super.draw(dirtyRect)
     }
 
     func setTitle(_ title: String) {

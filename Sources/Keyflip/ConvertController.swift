@@ -1,7 +1,4 @@
-import ApplicationServices
 import AppKit
-import CoreGraphics
-import Foundation
 import LayoutConversion
 
 @MainActor
@@ -11,15 +8,10 @@ final class ConvertController {
     private let pair: Pair
     private let rewriter: FieldRewriter
     private let reader: FieldReader
-    private var waitingForFocus = false
+    private let zed = ZedSelectionReader()
+    private var waitingRevision: UInt64?
 
-    init(
-        settings: SettingsStore,
-        tap: EventTap,
-        pair: Pair,
-        reader: FieldReader,
-        rewriter: FieldRewriter
-    ) {
+    init(settings: SettingsStore, tap: EventTap, pair: Pair, reader: FieldReader, rewriter: FieldRewriter) {
         self.settings = settings
         self.tap = tap
         self.pair = pair
@@ -29,181 +21,109 @@ final class ConvertController {
 
     func start() {
         ElectronAccessibility.prepareFrontmost()
-        tap.onTrigger = { [weak self] revision in
-            self?.handleTrigger(revision: revision)
-        }
-        DebugLog.event(
-            "start tap=\(tap.modeDescription) accessibility=\(AXIsProcessTrusted()) " +
-            "listenEvent=\(CGPreflightListenEventAccess()) " +
-            "path=\(Permissions.bundlePath) " +
-            "pair=\(pair.slotA ?? "nil")/\(pair.slotB ?? "nil") " +
-            "trigger=\(settings.trigger.glyph) maps=\(pair.loadedMapCount) "
-        )
+        KeyboardFocus.shared.watch()
+        tap.onTrigger = { [weak self] in self?.handleTrigger(revision: $0) }
+        DebugLog.event("start tap=\(tap.modeDescription) trigger=\(settings.trigger.glyph) maps=\(pair.loadedMapCount)")
     }
 
     func handleTrigger(revision: UInt64, retryingFocus: Bool = false) {
-        guard !waitingForFocus else {
-            DebugLog.event("ignored: waiting for accessibility activation")
-            return
+        guard revision == tap.session.inputRevision, waitingRevision != revision,
+              !zed.isReading, !rewriter.isSettling, pair.conversionMaps != nil else {
+            return DebugLog.event("trigger skipped: stale, busy or missing pair")
         }
-        guard tap.session.inputRevision == revision else {
-            DebugLog.event("cancelled: input changed after trigger")
-            return
-        }
-        guard !rewriter.isSettling else {
-            DebugLog.event("ignored: previous rewrite still settling")
-            return
-        }
-        guard let maps = pair.conversionMaps else {
-            DebugLog.event("abort: pair not ready (\(pair.slotA ?? "nil")/\(pair.slotB ?? "nil"))")
-            return
-        }
+        // Permission might have been granted since launch.
+        KeyboardFocus.shared.watch()
         let read = reader.read()
-        guard tap.session.inputRevision == revision else {
-            DebugLog.event("cancelled: input changed during field read")
-            return
-        }
+        guard tap.session.inputRevision == revision else { return }
         Permissions.promptIfAccessibilityLapsed(available: read.accessibilityAvailable)
-
         switch read {
+        case .unavailable, .unsupported: tap.session.end(reason: .accessibilityUnavailable)
+        case .markedText: tap.session.end(reason: .markedText)
+        case .secure: tap.session.end(reason: .secureInput)
         case .noFocus:
-            if !retryingFocus, waitForAccessibility(revision: revision) { return }
-            // Not an AX failure — the plainest "no target" there is.
-            DebugLog.event("field: no focus → toggle")
-            togglePair()
-        case .unavailable:
-            tap.session.end(reason: .accessibilityUnavailable)
-            // ADR 0004: a permission failure neither converts nor follows.
-            DebugLog.event("field: accessibility unavailable → silent")
-        case .unsupported:
-            tap.session.end(reason: .accessibilityUnavailable)
-            DebugLog.event("field exceeds Accessibility budget → skip")
-        case .markedText:
-            tap.session.end(reason: .markedText)
-            DebugLog.event("field: marked text → silent")
-        case .secure:
-            tap.session.end(reason: .secureInput)
-            DebugLog.event("field: secure input → silent")
-        case .field(var snap):
-            snap.inputRevision = revision
-            let reading = snap.reading
-            DebugLog.event(
-                "field: app=\(reading.app) role=\(reading.role) " +
-                "value=\(DebugLog.describeText(reading.value)) " +
-                "sel=\(reading.selectedRange) selected=\(DebugLog.describeText(reading.selectedText))"
-            )
-            convertField(snap, maps: maps)
+            if retryingFocus || !waitForAccessibility(revision) { togglePair() }
+        case .field(var snapshot):
+            snapshot.inputRevision = revision
+            convert(snapshot)
         }
     }
 
-    private func waitForAccessibility(revision: UInt64) -> Bool {
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
+    private func waitForAccessibility(_ revision: UInt64) -> Bool {
+        guard let pid = KeyboardFocus.shared.applicationPID() else { return false }
         let delay = ElectronAccessibility.remainingDelay(for: pid)
         guard delay > 0 else { return false }
-        waitingForFocus = true
-        DebugLog.event("waiting for accessibility activation pid=\(pid)")
+        waitingRevision = revision
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else { return }
-            self.waitingForFocus = false
-            guard self.tap.session.inputRevision == revision,
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
-                DebugLog.event("accessibility activation retry cancelled: input or app changed")
-                return
-            }
+            guard let self, self.waitingRevision == revision else { return }
+            self.waitingRevision = nil
+            guard KeyboardFocus.shared.applicationPID() == pid else { return }
             self.handleTrigger(revision: revision, retryingFocus: true)
         }
         return true
     }
 
-    private func convertField(_ snap: FieldSnapshot, maps: (slotA: LayoutMap, slotB: LayoutMap)) {
-        let verdict = TargetSelection.choose(in: snap.reading, session: tap.session, note: log)
-        switch verdict {
-        case .field(let target):
-            DebugLog.event("target: \(DebugLog.describeText(target.text)) range=\(target.range)")
-            apply(target.text, maps: maps) { output, done in
-                rewriter.rewrite(target, to: output, in: snap, then: done)
+    private func convert(_ snapshot: FieldSnapshot) {
+        let field = snapshot.reading
+        DebugLog.event("field: app=\(field.app) role=\(field.role) sel=\(field.selectedRange)")
+        guard ZedSelectionReader.supports(bundleID: snapshot.handle.application?.bundleIdentifier, role: field.role)
+        else { return convertField(snapshot) }
+        let probe = RewriteTransaction(snapshot: snapshot, session: tap.session, reader: reader, completion: { _ in })
+        zed.read(isCurrent: probe.canContinue) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .skip: return
+            case .currentLine: self.convertField(snapshot)
+            case .selection(let text):
+                self.apply(text, in: snapshot) { output, done in
+                    self.rewriter.typeOverCopiedSelection(output, in: snapshot, then: done)
+                }
             }
-        case .mirror(let text, let trailing):
-            DebugLog.event("target: typed \(DebugLog.describeText(text))")
-            apply(text, maps: maps, via: " (keys)") { output, done in
-                rewriter.typeOverMirror((text, trailing), as: output, in: snap, then: done)
-            }
-        case .none, .unusable:
-            togglePair()
         }
     }
 
-    /// The verdict's own account of itself, in the words the log has always
-    /// used for it.
-    private func log(_ note: TargetNote) {
-        switch note {
-        case .caretDisagreed(let field, let mirror, let keptMirror):
-            DebugLog.event(
-                "caret disagrees with mirror: field \(DebugLog.describeText(field)) " +
-                "vs typed \(DebugLog.describeText(mirror)) → \(keptMirror ? "keys" : "no rewrite")"
-            )
-        case .fieldHidesStartOfRun(let mirror):
-            DebugLog.event("field shows only the tail of \(DebugLog.describeText(mirror)) → keys")
-        case .noTarget(let sessionLive):
-            DebugLog.event("no target (session=\(sessionLive)) → toggle")
+    private func convertField(_ snapshot: FieldSnapshot) {
+        let verdict = TargetSelection.choose(in: snapshot.reading, session: tap.session) { note in
+            switch note {
+            case .caretDisagreed(_, _, let keep): DebugLog.event("caret mismatch: use mirror=\(keep)")
+            case .fieldHidesStartOfRun: DebugLog.event("field shows partial word")
+            case .noTarget: DebugLog.event("no target")
+            }
         }
+        guard snapshot.inputRevision == tap.session.inputRevision else { return }
+        switch verdict {
+        case .field(let target):
+            apply(target.text, in: snapshot) { output, done in
+                rewriter.rewrite(target, to: output, in: snapshot, then: done)
+            }
+        case .mirror(let text, let trailing):
+            apply(text, in: snapshot) { output, done in
+                rewriter.typeOverMirror((text, trailing), as: output, in: snapshot, then: done)
+            }
+        case .none, .unusable: togglePair()
+        }
+    }
+
+    private func togglePair() {
+        guard let ids = pair.ids else { return }
+        let current = [InputSources.currentID(), InputSources.currentLayoutID()].compactMap { $0 }
+        if let next = PairFollow.chooseDestination(from: current, in: ids) { follow(next) }
     }
 
     private func follow(_ destination: String) {
         DebugLog.event("follow \(destination) ok=\(InputSources.select(destination))")
     }
 
-    /// ADR 0004: a trigger with no target still follows — but only when the
-    /// current source is in the pair. Outside the pair it is a plain no-op.
-    private func togglePair() {
-        guard let ids = pair.ids else { return }
-        let current = [InputSources.currentID(), InputSources.currentLayoutID()].compactMap { $0 }
-        guard let dest = PairFollow.chooseDestination(from: current, in: ids) else {
-            DebugLog.event("toggle skipped: \(current) outside pair")
-            return
+    private func apply(_ text: String, in snapshot: FieldSnapshot,
+                       rewrite: (String, @escaping (RewriteOutcome) -> Void) -> Void) {
+        guard let maps = pair.conversionMaps,
+              let conversion = PairConversion.convert(target: text, slotA: maps.slotA, slotB: maps.slotB,
+                                                       currentSourceID: InputSources.currentID()),
+              snapshot.inputRevision == tap.session.inputRevision else { return }
+        DebugLog.event("convert: \(conversion.fromSourceID) → \(conversion.destinationID) \(DebugLog.describeText(text))")
+        if conversion.output == text { return follow(conversion.destinationID) }
+        // Changing the input source mid-rewrite can interrupt synthesized keystrokes.
+        rewrite(conversion.output) { [weak self] outcome in
+            if outcome.shouldFollow { self?.follow(conversion.destinationID) }
         }
-        DebugLog.event("toggle \(current) → \(dest) ok=\(InputSources.select(dest))")
-    }
-
-    private func apply(
-        _ text: String,
-        maps: (slotA: LayoutMap, slotB: LayoutMap),
-        via route: String = "",
-        rewrite: (String, @escaping (RewriteOutcome) -> Void) -> Void
-    ) {
-        guard let conv = convert(text, slotA: maps.slotA, slotB: maps.slotB, via: route) else { return }
-        guard conv.output != text else {
-            follow(conv.destinationID)
-            return
-        }
-        // Changing the layout before the rewrite settles can interrupt its keystrokes.
-        rewrite(conv.output) { [weak self] rewritten in
-            if rewritten.shouldFollow { self?.follow(conv.destinationID) }
-        }
-    }
-
-    /// The conversion for a run of text, logged the same way wherever the run
-    /// came from; `route` names the path, for the log alone. Nil on a tie with
-    /// the current source outside the pair — a no-op trigger (ADR 0001).
-    private func convert(
-        _ text: String,
-        slotA: LayoutMap,
-        slotB: LayoutMap,
-        via route: String = ""
-    ) -> Conversion? {
-        guard let conv = PairConversion.convert(
-            target: text,
-            slotA: slotA,
-            slotB: slotB,
-            currentSourceID: InputSources.currentID()
-        ) else {
-            DebugLog.event("convert: noOp \(DebugLog.describeText(text))")
-            return nil
-        }
-        DebugLog.event(
-            "convert: \(conv.fromSourceID) → \(conv.destinationID) " +
-            "\(DebugLog.describeText(text)) → \(DebugLog.describeText(conv.output))\(route)"
-        )
-        return conv
     }
 }

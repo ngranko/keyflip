@@ -13,12 +13,8 @@ final class RecordPanel: NSPanel {
     }
 
     static func make(anchoredTo button: NSStatusBarButton?) -> RecordPanel {
-        let panel = RecordPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 240, height: 88),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
-        )
+        let panel = RecordPanel(contentRect: NSRect(x: 0, y: 0, width: 240, height: 88),
+                                styleMask: [.titled, .closable], backing: .buffered, defer: false)
         panel.title = "Set trigger"
         panel.level = .floating
         panel.isFloatingPanel = true
@@ -30,33 +26,23 @@ final class RecordPanel: NSPanel {
     }
 
     private func fillContent() {
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 6
-        stack.translatesAutoresizingMaskIntoConstraints = false
-
         let line = NSTextField(labelWithString: "Press the new trigger.")
         line.font = .systemFont(ofSize: 13, weight: .medium)
         let hint = NSTextField(labelWithString: "Esc cancels.")
         hint.font = .systemFont(ofSize: 12)
         hint.textColor = .secondaryLabelColor
-        stack.addArrangedSubview(line)
-        stack.addArrangedSubview(hint)
-
-        guard let content = contentView else { return }
-        content.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
-        ])
+        let stack = NSStackView(views: [line, hint])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 6
+        guard let contentView else { return }
+        contentView.addSubview(stack)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.centerXAnchor.constraint(equalTo: contentView.centerXAnchor).isActive = true
+        stack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor).isActive = true
     }
 
-    /// Anchored to the button only while it is on a screen.
-    ///
-    /// Ice and Bartender hide an item by parking its window at x ≈ -4000, which
-    /// is a perfectly real rectangle: checking for one put the panel off screen
-    /// with it, asking for a keystroke where nobody could see it.
+    // Menu managers hide items off screen. Fall back to the main display in that case.
     private static func origin(near button: NSStatusBarButton?, sized size: NSSize) -> NSPoint {
         if let button, let window = button.window {
             let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
